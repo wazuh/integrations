@@ -170,7 +170,9 @@ def create_chart_image(data: dict, agg_name: str, viz_config: dict) -> str:
         ax.grid(True, linestyle=':', alpha=0.3, color='grey')
     else: 
         df = df.sort_values(by='doc_count', ascending=True)
-        bars = ax.barh(df[key_col], df['doc_count'], color=cyan, edgecolor='#ffffff', linewidth=1)
+        positions = range(len(df))
+        bars = ax.barh(positions, df['doc_count'], color=cyan, edgecolor='#ffffff', linewidth=1)
+        ax.set_yticks(positions, labels=df[key_col])
         ax.set_xlabel('Count', fontsize=10, color='black')
         ax.set_title(title, pad=15, fontsize=12, fontweight='bold', color='black')
         ax.tick_params(axis='y', labelsize=8, colors='black')
