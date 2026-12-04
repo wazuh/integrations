@@ -1,0 +1,139 @@
+<!--
+  ActivityWatch rules for Wazuh
+  File: /var/ossec/etc/rules/activitywatch_rules.xml   (owner wazuh:wazuh, mode 660)
+  Replaces the ActivityWatch block that was in local_rules.xml (rules 100200-100202).
+
+  Rule IDs used: 100200-100203, 100219-100226, 100230-100233, 100240
+  Groups used by the dashboard:
+    aw_window, aw_afk, aw_active, aw_idle, aw_web, aw_browser, aw_office, aw_communication,
+    aw_remote_access, aw_admin_tools, aw_entertainment, aw_incognito, aw_after_hours, aw_weekend
+-->
+<group name="activitywatch,">
+
+  <!-- ===================== Base rules ===================== -->
+
+  <!-- Every event written by aw-export.ps1 -->
+  <rule id="100200" level="3">
+    <decoded_as>json</decoded_as>
+    <field name="aw_source">^activitywatch$</field>
+    <description>ActivityWatch: $(aw_type) event</description>
+  </rule>
+
+  <!-- Active window -->
+  <rule id="100201" level="3">
+    <if_sid>100200</if_sid>
+    <field name="aw_type">^currentwindow$</field>
+    <description>ActivityWatch: $(aw_data.app) - $(aw_data.title)</description>
+    <group>aw_window,</group>
+  </rule>
+
+  <!-- Active / idle status (AFK) -->
+  <rule id="100202" level="3">
+    <if_sid>100200</if_sid>
+    <field name="aw_type">^afkstatus$</field>
+    <description>ActivityWatch: user is $(aw_data.status)</description>
+    <group>aw_afk,</group>
+  </rule>
+
+  <!-- Browser tab (only with the aw-watcher-web browser extension) -->
+  <rule id="100203" level="3">
+    <if_sid>100200</if_sid>
+    <field name="aw_type">^web.tab.current$</field>
+    <description>ActivityWatch: browser tab $(aw_domain)</description>
+    <group>aw_web,</group>
+  </rule>
+
+  <!-- ===================== Window categories (children of 100201) ===================== -->
+
+  <!-- Noise: lock screen and sign-in screen. Level 0 = no alert, not counted as activity -->
+  <rule id="100219" level="0">
+    <if_sid>100201</if_sid>
+    <field name="aw_data.app" type="pcre2">(?i)^(lockapp|logonui)\.exe$</field>
+    <description>ActivityWatch: lock screen (ignored)</description>
+  </rule>
+
+  <rule id="100220" level="3">
+    <if_sid>100201</if_sid>
+    <field name="aw_data.app" type="pcre2">(?i)^(msedge|chrome|firefox|brave|opera|vivaldi|iexplore)\.exe$</field>
+    <description>ActivityWatch: browser - $(aw_data.app) - $(aw_data.title)</description>
+    <group>aw_window,aw_browser,</group>
+  </rule>
+
+  <rule id="100221" level="3">
+    <if_sid>100201</if_sid>
+    <field name="aw_data.app" type="pcre2">(?i)^(winword|excel|powerpnt|outlook|olk|onenote|msaccess|mspub|visio|winproj|acrord32|acrobat|soffice)\.(exe|bin)$</field>
+    <description>ActivityWatch: office - $(aw_data.app) - $(aw_data.title)</description>
+    <group>aw_window,aw_office,</group>
+  </rule>
+
+  <rule id="100222" level="3">
+    <if_sid>100201</if_sid>
+    <field name="aw_data.app" type="pcre2">(?i)^(teams|ms-teams|slack|zoom|webex|ciscocollabhost|whatsapp|telegram|discord|signal|skype)\.exe$</field>
+    <description>ActivityWatch: communication - $(aw_data.app) - $(aw_data.title)</description>
+    <group>aw_window,aw_communication,</group>
+  </rule>
+
+  <!-- Remote access tools: worth a look, so a higher level -->
+  <rule id="100223" level="6">
+    <if_sid>100201</if_sid>
+    <field name="aw_data.app" type="pcre2">(?i)^(anydesk|teamviewer|teamviewer_service|rustdesk|mstsc|vncviewer|tvnviewer|screenconnect\.windowsclient|splashtop.*|remoting_desktop|parsecd)\.exe$</field>
+    <description>ActivityWatch: remote access tool in use - $(aw_data.app)</description>
+    <group>aw_window,aw_remote_access,</group>
+  </rule>
+
+  <rule id="100224" level="4">
+    <if_sid>100201</if_sid>
+    <field name="aw_data.app" type="pcre2">(?i)^(powershell|powershell_ise|pwsh|cmd|windowsterminal|wt|regedit|mmc|taskmgr|perfmon|resmon)\.exe$</field>
+    <description>ActivityWatch: admin tool in use - $(aw_data.app) - $(aw_data.title)</description>
+    <group>aw_window,aw_admin_tools,</group>
+  </rule>
+
+  <rule id="100225" level="3">
+    <if_sid>100201</if_sid>
+    <field name="aw_data.app" type="pcre2">(?i)^(spotify|vlc|steam|steamwebhelper|epicgameslauncher|battle\.net|netflix|wmplayer)\.exe$</field>
+    <description>ActivityWatch: entertainment - $(aw_data.app)</description>
+    <group>aw_window,aw_entertainment,</group>
+  </rule>
+
+  <!-- ===================== Active / idle (children of 100202) ===================== -->
+
+  <rule id="100230" level="3">
+    <if_sid>100202</if_sid>
+    <field name="aw_data.status">^afk$</field>
+    <description>ActivityWatch: user idle for $(aw_duration) s</description>
+    <group>aw_afk,aw_idle,</group>
+  </rule>
+
+  <rule id="100231" level="3">
+    <if_sid>100202</if_sid>
+    <field name="aw_data.status">^not-afk$</field>
+    <description>ActivityWatch: user active for $(aw_duration) s</description>
+    <group>aw_afk,aw_active,</group>
+  </rule>
+
+  <!-- Activity outside working hours. Uses the MANAGER's clock when the event is analyzed
+       (up to one export interval after the activity). Adjust the hours to the customer. -->
+  <rule id="100232" level="5">
+    <if_sid>100231</if_sid>
+    <time>8 pm - 7 am</time>
+    <description>ActivityWatch: user active outside working hours ($(aw_duration) s)</description>
+    <group>aw_afk,aw_active,aw_after_hours,</group>
+  </rule>
+
+  <rule id="100233" level="5">
+    <if_sid>100231</if_sid>
+    <weekday>weekends</weekday>
+    <description>ActivityWatch: user active during the weekend ($(aw_duration) s)</description>
+    <group>aw_afk,aw_active,aw_weekend,</group>
+  </rule>
+
+  <!-- ===================== Browser tabs (children of 100203) ===================== -->
+
+  <rule id="100240" level="5">
+    <if_sid>100203</if_sid>
+    <field name="aw_data.incognito">^true$</field>
+    <description>ActivityWatch: private/incognito browsing - $(aw_domain)</description>
+    <group>aw_web,aw_incognito,</group>
+  </rule>
+
+</group>
