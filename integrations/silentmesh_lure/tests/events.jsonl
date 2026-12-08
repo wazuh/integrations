@@ -1,0 +1,7 @@
+{"lure_source":"silentmesh_lure","severity":"high","bait_file":"lab-bait.txt","source":"192.0.2.10:45678","demo":false}
+{"lure_source":"silentmesh_lure","severity":"high","bait_file":"lab-bait.txt","source":"192.0.2.10:45678"}
+{"lure_source":"silentmesh_lure","severity":"high","bait_file":"lab-bait.txt","source":"127.0.0.1:45678","demo":true}
+{"lure_source":"silentmesh_lure","severity":"medium","source":"192.0.2.10:45678"}
+{"lure_source":"silentmesh_lure","type":"ack","ids":[1],"by":"fixture"}
+{"lure_source":"some_other_product","severity":"high","bait_file":"lab-bait.txt","demo":false}
+{"lure_source":"silentmesh_lure","severity":"high","bait_file":"","demo":false}
