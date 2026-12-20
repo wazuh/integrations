@@ -9,7 +9,16 @@
     <if_sid>118971</if_sid>
     <field name="severity" type="pcre2">^high$</field>
     <field name="bait_file" type="pcre2">\S</field>
+    <field name="service" type="pcre2" negate="yes">^agent-memory$</field>
     <regex type="pcre2" negate="yes">"demo"\s*:\s*true\b</regex>
     <description>SilentMesh Lure detected use of a planted credential.</description>
+  </rule>
+
+  <rule id="118973" level="10">
+    <if_sid>118971</if_sid>
+    <field name="severity" type="pcre2">^high$</field>
+    <field name="service" type="pcre2">^agent-memory$</field>
+    <regex type="pcre2" negate="yes">"demo"\s*:\s*true\b</regex>
+    <description>SilentMesh Lure found hidden instructions in an AI agent's memory or instruction file.</description>
   </rule>
 </group>

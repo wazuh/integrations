@@ -1,8 +1,23 @@
 # SilentMesh Lure–Wazuh Integration
 
+## Table of Contents
+
+* [Introduction](#introduction)
+* [Prerequisites](#prerequisites)
+* [Installation and Configuration](#installation-and-configuration)
+    * [Installing Lure](#installing-lure)
+    * [Initial Lure configuration](#initial-lure-configuration)
+    * [Installing Wazuh](#installing-wazuh)
+    * [Initial Wazuh configuration](#initial-wazuh-configuration)
+    * [Using the integration files](#using-the-integration-files)
+* [Integration Steps](#integration-steps)
+* [Integration Testing](#integration-testing)
+* [Sources](#sources)
+* [Provenance and Maintenance](#provenance-and-maintenance)
+
 ## Introduction
 
-This draft reads Lure's local JSON-lines alert log. It proposes one Wazuh alert for high-severity records that name a bait file. It leaves medium events, acknowledgements and simulated events out of the proposed rule.
+This draft reads Lure's local JSON-lines alert log. It proposes a Wazuh alert for high-severity records that name a bait file, and a separate alert when Lure finds hidden instructions in an AI agent's memory or instruction file. It leaves medium events, acknowledgements and simulated events out of the proposed rule.
 
 ## Prerequisites
 
@@ -26,7 +41,7 @@ Use your existing Wazuh 4.x test deployment, or follow the [installation guide](
 
 #### Initial Wazuh configuration
 
-Check for rule IDs 118971 and 118972 in local rules. If either is in use, choose two unused custom IDs and update the child rule reference and test expectations.
+Check for rule IDs 118971, 118972 and 118973 in local rules. If any is in use, choose unused custom IDs and update the child rule reference and test expectations.
 
 #### Using the integration files
 
@@ -42,7 +57,7 @@ The collector reads one JSON event per line and adds a source label. The rules c
 
 ### Ruleset test
 
-Paste the lines in `tests/events.jsonl` into `/var/ossec/bin/wazuh-logtest` on a test manager with the rule file installed. The first two lines should fire rule 118972. Lines 3–7 should produce no alert from this integration. The manually supplied label stands in for the collector during this test.
+Paste the lines in `tests/events.jsonl` into `/var/ossec/bin/wazuh-logtest` on a test manager with the rule file installed. The first two lines should fire rule 118972. Line 8 (hidden text in an agent's memory file) should fire rule 118973. Lines 3–7 and 9 should produce no alert from this integration. The manually supplied label stands in for the collector during this test.
 
 ### Collection test
 
@@ -59,4 +74,4 @@ The files were checked locally against synthetic fixtures using the Lure 0.1.0b5
 
 ## Provenance and Maintenance
 
-Original design based on Lure's published log format and Wazuh's public documentation. Prepared as a draft for SilentMesh Systems. Wazuh runtime versions validated: none. Integration maintainer and support ownership are pending confirmation before submission.
+Original design based on Lure's published log format and Wazuh's public documentation. Prepared as a draft for SilentMesh Systems. Wazuh runtime versions validated: none. Maintainer: Mayur Agarwal, SilentMesh Systems (GitHub: mayur-3112). Support: issues on this repository or on [SilentMesh-Systems/Lure](https://github.com/SilentMesh-Systems/Lure/issues).

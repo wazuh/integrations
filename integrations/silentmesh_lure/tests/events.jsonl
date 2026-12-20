@@ -5,3 +5,5 @@
 {"lure_source":"silentmesh_lure","type":"ack","ids":[1],"by":"fixture"}
 {"lure_source":"some_other_product","severity":"high","bait_file":"lab-bait.txt","demo":false}
 {"lure_source":"silentmesh_lure","severity":"high","bait_file":"","demo":false}
+{"lure_source":"silentmesh_lure","severity":"high","service":"agent-memory","bait_file":"/home/lab/.claude/CLAUDE.md","agent_finding":"hidden text in agent instructions","source":"127.0.0.1:0"}
+{"lure_source":"silentmesh_lure","severity":"medium","service":"agent-memory","bait_file":"/home/lab/.claude.json","agent_finding":"new MCP server","source":"127.0.0.1:0"}
