@@ -1,0 +1,5 @@
+<localfile>
+  <location>/absolute/path/to/alerts.jsonl</location>
+  <log_format>json</log_format>
+  <label key="lure_source">silentmesh_lure</label>
+</localfile>
