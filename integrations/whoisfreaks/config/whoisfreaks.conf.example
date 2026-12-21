@@ -1,0 +1,211 @@
+# WhoisFreaks for Wazuh: connector settings
+#
+# Installed as /var/ossec/etc/whoisfreaks/whoisfreaks.conf (root:wazuh 0640).
+# Every setting is optional; the values shown are the defaults. Uncomment a
+# line to change it. Unknown sections or keys are rejected, so a typo stops
+# the run with a clear message instead of being ignored.
+#
+# The API key is not stored here. Put it in the file named by api_key_file
+# (one line, nothing else), or export WHOISFREAKS_API_KEY for a manual run.
+# Support: support@whoisfreaks.com
+
+[api]
+# api_key_file = /var/ossec/etc/whoisfreaks/api_key
+# Both URLs must use https://. Plain http:// is accepted only for this host
+# (127.0.0.1, ::1, localhost), which is meant for tests.
+# lookup_base_url = https://api.whoisfreaks.com
+# feeds_base_url = https://files.whoisfreaks.com
+# Timeout for one lookup request and for one feed page, in seconds.
+# timeout_seconds = 30
+# feed_timeout_seconds = 300
+# Retries for 429, 5xx and network errors (exponential backoff with jitter;
+# Retry-After from the API is honoured).
+# max_retries = 4
+# backoff_base_seconds = 2
+# backoff_max_seconds = 120
+# Outbound proxy, for example http://proxy.example.local:3128 or
+# http://user:password@proxy.example.local:3128. Only http:// proxy URLs are
+# supported; traffic to WhoisFreaks still goes through the proxy as HTTPS
+# (CONNECT tunnel), so the proxy never sees the API key.
+# proxy =
+# CA bundle to trust instead of the system one, for example for a TLS
+# inspection proxy. By default the system bundle is used.
+# ca_bundle =
+# verify_tls = yes
+
+[wazuh]
+# path = /var/ossec
+# state_dir = /var/ossec/var/whoisfreaks
+# log_dir = /var/ossec/logs/whoisfreaks
+# log_level = INFO
+# Send status and enrichment events to analysisd (shown as WhoisFreaks alerts).
+# send_events = yes
+
+[reload]
+# How analysisd picks up new list contents after a feed sync:
+#   auto       reload-ruleset on the analysisd socket (Wazuh 4.13+); on older
+#              managers, which lack the command, restart_command instead
+#   analysisd  reload-ruleset only (Wazuh 4.13+)
+#   api        PUT /manager/analysisd/reload (or /cluster/...) through the
+#              Wazuh API (Wazuh 4.13+)
+#   restart    always run restart_command
+#   none       do nothing; lists load at the next restart
+# mode = auto
+# restart_command = /var/ossec/bin/wazuh-control restart
+# For mode = api. The credentials file holds one line: user:password. The
+# feed job reads it as the wazuh user: chown root:wazuh, chmod 640.
+# api_url = https://127.0.0.1:55000
+# api_credentials_file =
+# api_scope = manager
+# The Wazuh API ships with a self-signed certificate. Trust exactly that
+# certificate by pointing api_ca_bundle at it; on 127.0.0.1 the connector
+# then skips only the host name check, which that certificate cannot pass:
+# api_ca_bundle = /var/ossec/api/configuration/ssl/server.crt
+# If the API has a certificate from your own CA, point api_ca_bundle at that
+# CA instead. Avoid api_verify_tls = no: the API password would go to
+# whatever answers on api_url.
+# api_verify_tls = yes
+# api_ca_bundle =
+# api_timeout_seconds = 60
+
+[feeds]
+# Master switch for the daily feed job.
+# enabled = yes
+# Rows per request. 100000 is far faster than the documented 1000; if the
+# API refuses it, the job drops to 1000 by itself.
+# page_size = 100000
+# The job stops before downloading when less free space than this is left
+# in state_dir. A full phishing plus malware day needs about 1.5 GB.
+# min_free_disk_mb = 2048
+# Lines sorted in memory at once while building a list (about 100 MB per
+# million lines).
+# sort_chunk_lines = 1000000
+# Shared services the feeds name by host (docs.google.com, t.co, ...) are left
+# out of the lists, so normal visits do not raise alerts. See README, "Shared
+# services". Set to no to use only your own exclude file.
+# default_exclusions = yes
+# Your own names to leave out, one per line ("example.com", "*.example.com",
+# "!t.co" to put a default back). Empty means
+# <wazuh path>/etc/whoisfreaks/exclude.txt.
+# exclude_file =
+
+# One section per feed. Each feed needs its own subscription; a feed your
+# plan does not include is skipped with a warning (rule 109704), the others
+# keep running. Turn off the ones you do not buy to save a request a day.
+#
+#   enabled    download this feed
+#   date       download this day once (YYYY-MM-DD). It must be inside the
+#              feed window shown by "whoisfreaks feeds status"; otherwise the
+#              latest day is used and a warning is logged. Leave empty to
+#              always follow the newest day.
+#   keep_days  days kept in the CDB list (1 to 90)
+#   archive    also keep the raw rows of each day as a gzip file
+#   whois      (newly registered feeds only) download the CSV with WHOIS
+#              fields instead of the plain domain list. Bigger, and needs
+#              the WHOIS edition of the feed. Either way the list value is
+#              the day the domain showed up in the feed.
+
+[feed:phishing]
+# enabled = yes
+# date =
+# keep_days = 1
+# archive = no
+
+[feed:malware]
+# enabled = yes
+# date =
+# keep_days = 1
+# archive = no
+
+[feed:spam]
+# enabled = yes
+# date =
+# keep_days = 1
+# archive = no
+
+[feed:nrd_gtld]
+# enabled = yes
+# date =
+# keep_days = 7
+# whois = no
+# archive = no
+
+[feed:nrd_cctld]
+# enabled = yes
+# date =
+# keep_days = 7
+# whois = no
+# archive = no
+
+[integration]
+# Lookups run for every domain and IP pulled from an alert routed to the
+# custom-whoisfreaks integration. Each one costs credits (see
+# "whoisfreaks lookup list"); results are cached for cache_ttl_hours.
+#
+# Domain lookups, any of: whois, whois_history, dns, dns_history,
+#   domain_availability, domain_reputation, ssl, subdomains
+# domain_lookups = domain_reputation, whois
+# IP lookups, any of: dns, reverse_dns, ip_geolocation, ip_security, ip_whois
+# ip_lookups = ip_security
+#
+# Alert fields (dotted paths) to read indicators from.
+# domain_fields = data.win.eventdata.queryName, data.dns.rrname, data.tls.sni, data.http.hostname, data.whoisfreaks_domain
+# url_fields = data.url, data.http.url_full
+# ip_fields = data.srcip, data.dstip, data.src_ip, data.dest_ip, data.win.eventdata.destinationIp, data.win.eventdata.sourceIp
+#
+# Also check the downloaded feed lists (free, no credits).
+# check_local_feeds = yes
+# Match www.bad.example against a listed bad.example. Public suffixes such
+# as co.uk are never matched this way.
+# parent_domain_match = yes
+# max_indicators_per_alert = 3
+# skip_private_ips = yes
+# Domains ending in these labels are never looked up.
+# ignore_suffixes = local, localhost, localdomain, lan, internal, intranet, home.arpa, in-addr.arpa, ip6.arpa, test, example, invalid, onion, alt, corp, home
+# Domains (and their subdomains) that are never looked up, for example your own.
+# allowlist =
+# cache_ttl_hours = 24
+# Credit guard shared by all integration processes: at most this many
+# credits a minute (a WHOIS lookup costs 1, a typosquatting search more).
+# 0 turns the guard off. If the cache cannot be opened, no lookups run.
+# max_credits_per_minute = 60
+# request_timeout_seconds = 10
+# Total time one alert may spend on lookups (1 to 120). integratord runs
+# alerts one after the other, so keep this short.
+# max_runtime_seconds = 15
+# newly_registered_days = 30
+# ip_high_risk_score = 75
+# ip_medium_risk_score = 40
+
+# Lookup parameters. Every parameter of every operation can be set here and
+# is used both by enrichment and by "whoisfreaks lookup <operation>".
+# Command line flags win over these values; the domain or IP being looked
+# up is always set by the connector. Run "whoisfreaks lookup list" for the
+# full list of operations and parameters.
+#
+# [lookup.dns]
+# type = A,AAAA,MX,NS
+# cnameDepth = 2
+# relativeRecords = false
+#
+# [lookup.dns_history]
+# type = A
+#
+# [lookup.ssl]
+# chain = true
+# sslRaw = false
+#
+# [lookup.subdomains]
+# status = active
+#
+# [lookup.domain_availability]
+# sug = true
+# count = 5
+#
+# [lookup.reverse_whois]
+# mode = mini
+# exact = true
+#
+# [lookup.reverse_dns]
+# exact = true
+# sort = desc
