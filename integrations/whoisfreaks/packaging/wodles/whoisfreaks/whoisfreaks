@@ -1,0 +1,31 @@
+#!/bin/sh
+# WhoisFreaks for Wazuh: starts whoisfreaks.py with the Python that ships with
+# the Wazuh manager, so nothing has to be installed with pip.
+#
+# Also used, under another name, as /var/ossec/integrations/custom-whoisfreaks:
+# the script always runs "<its own name>.py" from its own directory.
+
+SELF_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+SELF_NAME="$(basename "$0")"
+
+if [ -z "${WAZUH_PATH:-}" ]; then
+    case "${SELF_DIR}" in
+        */wodles/*) WAZUH_PATH="$(cd "${SELF_DIR}/../.." && pwd -P)" ;;
+        */integrations) WAZUH_PATH="$(cd "${SELF_DIR}/.." && pwd -P)" ;;
+        *) WAZUH_PATH="/var/ossec" ;;
+    esac
+fi
+export WAZUH_PATH
+
+PYTHON="${WAZUH_PATH}/framework/python/bin/python3"
+if [ ! -x "${PYTHON}" ]; then
+    PYTHON="$(command -v python3 || true)"
+fi
+if [ -z "${PYTHON}" ]; then
+    echo "whoisfreaks: no Python 3 found (expected ${WAZUH_PATH}/framework/python/bin/python3)" >&2
+    exit 1
+fi
+
+# -I: ignore PYTHON* variables and the user site directory. The script adds
+# its own library path, so nothing else is picked up from the environment.
+exec "${PYTHON}" -I "${SELF_DIR}/${SELF_NAME}.py" "$@"

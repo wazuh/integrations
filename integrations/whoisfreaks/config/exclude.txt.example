@@ -1,0 +1,13 @@
+# WhoisFreaks for Wazuh: names to keep out of the CDB lists.
+#
+# The feed job leaves these names out when it writes the lists under
+# etc/lists/whoisfreaks/. Shared services such as docs.google.com, t.co or
+# s3.amazonaws.com are already left out by default (README, "Shared
+# services"). Add your own names here, for example your company's domains.
+#
+#   example.com      leave out this exact name
+#   *.example.com    leave out the name and every name under it
+#   !t.co            put one of the default names back on the lists
+#
+# Changes apply on the next feed run, or right away with:
+#   /var/ossec/wodles/whoisfreaks/whoisfreaks feeds rebuild-lists

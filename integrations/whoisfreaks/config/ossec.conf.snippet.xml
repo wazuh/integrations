@@ -1,0 +1,56 @@
+<!--
+  WhoisFreaks for Wazuh: ossec.conf additions (manager only).
+
+  install.sh --configure-ossec adds these for you. To do it by hand:
+
+  1. Put the five <list> lines inside the EXISTING <ruleset> block, next to
+     the default lists. Do not add a second <ruleset> block: Wazuh then
+     ignores the default rules.
+  2. Paste the <integration> and <wodle> blocks inside <ossec_config>.
+  3. Restart the manager once: /var/ossec/bin/wazuh-control restart
+-->
+
+<!-- 1. inside <ruleset> -->
+    <list>etc/lists/whoisfreaks/phishing</list>
+    <list>etc/lists/whoisfreaks/malware</list>
+    <list>etc/lists/whoisfreaks/spam</list>
+    <list>etc/lists/whoisfreaks/nrd_gtld</list>
+    <list>etc/lists/whoisfreaks/nrd_cctld</list>
+
+<!-- 2. inside <ossec_config> -->
+
+  <!-- Enrich alerts with WhoisFreaks lookups. This block sends phishing
+       and malware feed hits (level 10 and up; spam and newly registered
+       domain hits are level 4 and 5). Lower <level> to 4 to enrich those
+       too. integratord runs one script at a time, so every enriched alert
+       waits for the one before it: keep the volume small. All filters in
+       one block must match; to enrich other alerts add a second
+       <integration> block named custom-whoisfreaks with its own <rule_id>,
+       <group> or <level>. Every enriched indicator costs credits unless it
+       is cached. The API key is read from /var/ossec/etc/whoisfreaks/api_key;
+       leave <api_key> out of this block (it would show in the process list). -->
+  <integration>
+    <name>custom-whoisfreaks</name>
+    <group>whoisfreaks_feed_hit</group>
+    <level>8</level>
+    <alert_format>json</alert_format>
+    <!-- Optional per-integration overrides (same keys as [integration]):
+    <options>{"domain_lookups": ["domain_reputation", "whois"], "ip_lookups": ["ip_security"]}</options>
+    -->
+  </integration>
+
+  <!-- Daily feed download. Runs every 6 hours so a new day is picked up
+       within hours of publication; runs that find nothing new cost one
+       status request. ignore_output keeps the job's console output out of
+       the event stream; results arrive as WhoisFreaks events instead.
+       timeout: a job still running after 5 hours is stopped; it saves its
+       checkpoint and the next run resumes there. -->
+  <wodle name="command">
+    <disabled>no</disabled>
+    <tag>whoisfreaks-feeds</tag>
+    <command>/var/ossec/wodles/whoisfreaks/whoisfreaks feeds sync</command>
+    <interval>6h</interval>
+    <ignore_output>yes</ignore_output>
+    <run_on_start>yes</run_on_start>
+    <timeout>18000</timeout>
+  </wodle>
