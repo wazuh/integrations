@@ -1,0 +1,9 @@
+metadata:
+  title: whatoblock
+  author: whatoblock.com
+  description: Verdicts of the whatoblock IP Intelligence API for the source addresses of findings.
+  documentation: https://github.com/Whatoblock-com/integrations/tree/main/wazuh5
+  references:
+    - https://whatoblock.com/documentation/ip-lookup-api
+category: security
+enabled: true

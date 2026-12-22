@@ -1,0 +1,10 @@
+[Unit]
+Description=Look up the source addresses of recent Wazuh findings in whatoblock IP Intelligence
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/whatoblock/wazuh5-enrich.env
+ExecStart=/usr/local/bin/whatoblock-wazuh5 enrich --indexer https://wazuh-indexer.example.org:9200 --ca-file /etc/whatoblock/indexer-ca.pem
+UMask=0027

@@ -1,0 +1,9 @@
+[Unit]
+Description=Run whatoblock-wazuh5 enrich every minute
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=1min
+
+[Install]
+WantedBy=timers.target

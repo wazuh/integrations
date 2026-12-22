@@ -1,0 +1,19 @@
+metadata:
+  title: "whatoblock: address {{threat.indicator.ip}} not checked"
+  description: >-
+    The lookup of the source address of a recent finding failed. The address was not checked, which says
+    nothing about it. The error code is in event.reason.
+  author: whatoblock.com
+  references:
+    - https://whatoblock.com/documentation/ip-lookup-api
+enabled: true
+status: experimental
+level: low
+logsource:
+  product: whatoblock
+  category: threat
+detection:
+  condition: selection
+  selection:
+    wazuh.integration.name: whatoblock
+    event.outcome: failure

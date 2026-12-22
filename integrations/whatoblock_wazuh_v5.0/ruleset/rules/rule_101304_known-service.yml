@@ -1,0 +1,19 @@
+metadata:
+  title: "whatoblock: known service {{threat.indicator.ip}}"
+  description: >-
+    The source address of a recent finding belongs to a crawler, scanner project, resolver or other
+    service that whatoblock recognises. Likely noise, never an indicator.
+  author: whatoblock.com
+  references:
+    - https://whatoblock.com/documentation/ip-lookup-api
+enabled: true
+status: experimental
+level: informational
+logsource:
+  product: whatoblock
+  category: threat
+detection:
+  condition: selection
+  selection:
+    wazuh.integration.name: whatoblock
+    tags: "whatoblock:known_service"

@@ -1,0 +1,62 @@
+name: decoder/whatoblock/0
+enabled: true
+metadata:
+  title: whatoblock IP Intelligence verdicts
+  description: >-
+    One line per address that whatoblock-wazuh5 looked up, read by a Wazuh agent with a json localfile.
+    The address goes to threat.indicator.ip and related.ip, the verdict to tags as whatoblock:<verdict>,
+    a failed lookup to event.outcome failure with the error code in event.reason. The whole answer
+    summary stays in event.original.
+  author: whatoblock.com
+  references:
+    - https://whatoblock.com/documentation/ip-lookup-api
+check: starts_with($event.original, "{\"whatoblock\":")
+normalize:
+  - map:
+      - _w: parse_json($event.original)
+      - event.kind: enrichment
+      - event.category: array_append(threat)
+      - event.type: array_append(indicator)
+      - event.dataset: whatoblock
+      - event.action: ip-lookup
+      - message: $_w.whatoblock.message
+      - threat.feed.name: whatoblock
+      - threat.indicator.provider: whatoblock.com
+      - threat.indicator.ip: $_w.whatoblock.ip
+      - related.ip: array_append($_w.whatoblock.ip)
+      - _w.version: ip_version($_w.whatoblock.ip)
+      - tags: array_append(whatoblock)
+  - check:
+      - _w.version: IPv4
+    map:
+      - threat.indicator.type: ipv4-addr
+  - check:
+      - _w.version: IPv6
+    map:
+      - threat.indicator.type: ipv6-addr
+  - check:
+      - _w.whatoblock.lookup: failed
+    map:
+      - event.outcome: failure
+      - event.reason: $_w.whatoblock.error
+      - tags: array_append(whatoblock:not_checked)
+  - check:
+      - _w.whatoblock.lookup: ok
+    map:
+      - event.outcome: success
+      - _w.verdict: concat(whatoblock:, $_w.whatoblock.verdict)
+      - tags: array_append($_w.verdict)
+      - threat.indicator.first_seen: $_w.whatoblock.first_seen
+      - threat.indicator.last_seen: $_w.whatoblock.last_seen
+      - threat.indicator.reference: $_w.whatoblock.evidence_url
+      - threat.indicator.geo.country_iso_code: $_w.whatoblock.country
+      - threat.indicator.as.number: $_w.whatoblock.asn
+      - threat.indicator.as.organization.name: $_w.whatoblock.as_name
+  - check:
+      - _w.whatoblock.reasons.0: exists()
+    map:
+      - threat.indicator.description: join($_w.whatoblock.reasons, ", ")
+  - check:
+      - _w.whatoblock.expired: true
+    map:
+      - tags: array_append(whatoblock:expired)
