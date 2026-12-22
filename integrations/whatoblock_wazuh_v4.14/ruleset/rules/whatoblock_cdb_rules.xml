@@ -1,0 +1,38 @@
+<!--
+  whatoblock IP Intelligence rules for Wazuh, CDB list.
+  Copy to /var/ossec/etc/rules/ together with the list declaration etc/lists/whatoblock in
+  ossec.conf: without the list, analysisd ignores these rules and warns at each start. Rule ids
+  101310 to 101312 (101300 to 101319 are reserved for whatoblock).
+  The custom integration way has its own file, whatoblock_rules.xml. Use one of the two ways, not
+  both, or each address alerts twice.
+-->
+<group name="whatoblock,">
+
+  <!--
+    CDB list: each line is address:verdict. match_key_value, because address_match_key_value
+    matched addresses missing from the list in Wazuh 4.14.11. These rules replace the alert they
+    match, so they raise or lower the level of the original alert.
+  -->
+  <rule id="101310" level="12">
+    <if_group>authentication_failed|authentication_success|web|attack</if_group>
+    <list field="srcip" lookup="match_key_value" check_value="malicious">etc/lists/whatoblock</list>
+    <description>whatoblock: $(srcip) is malicious</description>
+    <group>whatoblock_cdb,whatoblock_malicious,</group>
+  </rule>
+
+  <rule id="101311" level="7">
+    <if_group>authentication_failed|authentication_success|web|attack</if_group>
+    <list field="srcip" lookup="match_key_value" check_value="suspicious">etc/lists/whatoblock</list>
+    <description>whatoblock: $(srcip) is suspicious</description>
+    <group>whatoblock_cdb,whatoblock_suspicious,</group>
+  </rule>
+
+  <!-- Quiets failed logins, web noise and scans from known services, never a successful login. -->
+  <rule id="101312" level="2">
+    <if_group>authentication_failed|web|attack</if_group>
+    <list field="srcip" lookup="match_key_value" check_value="known_service">etc/lists/whatoblock</list>
+    <description>whatoblock: $(srcip) is a known service, likely noise</description>
+    <group>whatoblock_cdb,whatoblock_known_service,</group>
+  </rule>
+
+</group>

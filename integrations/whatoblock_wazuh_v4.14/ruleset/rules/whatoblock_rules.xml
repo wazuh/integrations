@@ -1,0 +1,63 @@
+<!--
+  whatoblock IP Intelligence rules for Wazuh, custom integration.
+  Copy to /var/ossec/etc/rules/. Rule ids 101300 to 101306 (101300 to 101319 are reserved for
+  whatoblock), read the events custom-whatoblock sends back.
+  The CDB list way has its own file, whatoblock_cdb_rules.xml. Use one of the two ways, not both,
+  or each address alerts twice.
+-->
+<group name="whatoblock,">
+
+  <rule id="101300" level="0">
+    <decoded_as>json</decoded_as>
+    <field name="integration">^whatoblock$</field>
+    <description>whatoblock: lookup result</description>
+    <options>no_full_log</options>
+  </rule>
+
+  <rule id="101301" level="12">
+    <if_sid>101300</if_sid>
+    <field name="whatoblock.verdict">^malicious$</field>
+    <description>whatoblock: $(whatoblock.ip) is malicious ($(whatoblock.reasons)), seen in rule $(whatoblock.source.rule)</description>
+    <group>whatoblock_malicious,</group>
+  </rule>
+
+  <rule id="101302" level="6">
+    <if_sid>101300</if_sid>
+    <field name="whatoblock.verdict">^suspicious$</field>
+    <description>whatoblock: $(whatoblock.ip) is suspicious ($(whatoblock.reasons)), seen in rule $(whatoblock.source.rule)</description>
+    <group>whatoblock_suspicious,</group>
+  </rule>
+
+  <!--
+    Answers come from the latest snapshot of the API, so even a fresh answer's valid_until can have
+    passed. Such an answer no longer raises the level, as the CDB list no longer holds it.
+  -->
+  <rule id="101303" level="3">
+    <if_sid>101301, 101302</if_sid>
+    <field name="whatoblock.expired">^true$</field>
+    <description>whatoblock: $(whatoblock.ip) was $(whatoblock.verdict) until $(whatoblock.valid_until) ($(whatoblock.reasons))</description>
+    <group>whatoblock_expired,</group>
+  </rule>
+
+  <!-- Level 2 is below the default log_alert_level of 3: these are not stored as alerts. -->
+  <rule id="101304" level="2">
+    <if_sid>101300</if_sid>
+    <field name="whatoblock.verdict">^known_service$</field>
+    <description>whatoblock: $(whatoblock.ip) is a known service ($(whatoblock.reasons)), likely noise</description>
+    <group>whatoblock_known_service,</group>
+  </rule>
+
+  <rule id="101305" level="2">
+    <if_sid>101300</if_sid>
+    <field name="whatoblock.verdict">^not_seen$</field>
+    <description>whatoblock: $(whatoblock.ip) not seen, which is no proof that it is clean</description>
+  </rule>
+
+  <rule id="101306" level="3">
+    <if_sid>101300</if_sid>
+    <field name="whatoblock.lookup">^failed$</field>
+    <description>whatoblock: $(whatoblock.ip) was not checked, lookup failed: $(whatoblock.error)</description>
+    <group>whatoblock_error,</group>
+  </rule>
+
+</group>

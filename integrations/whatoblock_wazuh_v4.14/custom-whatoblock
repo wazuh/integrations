@@ -1,0 +1,5 @@
+#!/bin/sh
+# Runs custom-whatoblock.py with the Python interpreter that ships with the Wazuh manager.
+DIR_NAME="$(cd "$(dirname "$0")" && pwd -P)"
+WAZUH_PATH="$(cd "${DIR_NAME}/.." && pwd)"
+exec "${WAZUH_PATH}/framework/python/bin/python3" "${DIR_NAME}/$(basename "$0").py" "$@"
