@@ -12,7 +12,7 @@ metadata:
 parents:
   - decoder/core-wazuh-message/0
 
-check: string_equal($_tmp_json.service_name, "claude-code")
+check: string_eq($_tmp_json.service_name, "claude-code")
 
 normalize:
   - map:
