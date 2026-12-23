@@ -261,16 +261,18 @@ def run_locked(args, indexer, state_path):
     if getattr(args, "file", None):
         with open(args.file) as f:
             seen += [line.strip() for line in f if line.strip() and not line.startswith("#")]
-    known, pending = state["addresses"], state["pending"]
-    # Answers that were not what the API sends are not asked for again for an hour: the lookup
-    # was counted, and asking every run would count it every run.
-    refused = state.setdefault("refused", {})
+    # Answers and refusals are kept by the address the API answers for, so every spelling of an
+    # address shares one lookup an hour. Answers that were not what the API sends are not asked
+    # for again for an hour: the lookup was counted, and asking every run would count it every run.
+    known, refused = by_api_form(state)
+    pending = state["pending"]
+    found = list(dict.fromkeys(list(pending) + seen))
     due = [
         address
-        for address in dict.fromkeys(list(pending) + seen)
+        for address in found
         if address_to_ask(address)
-        and not checked_lately(known.get(address), now)
-        and now - refused.get(address, 0) >= CACHE_SECONDS
+        and not checked_lately(known.get(address_to_ask(address)), now)
+        and now - refused.get(address_to_ask(address), 0) >= CACHE_SECONDS
     ]
 
     if state["quota_until"] > now:
@@ -281,17 +283,14 @@ def run_locked(args, indexer, state_path):
         )
         state["quota_until"] = quota_until
     newly_unchecked = [address for address in unchecked if address not in pending]
-    for address, answer in answers.items():
-        known[address] = {
-            "verdict": answer["verdict"],
-            "valid_until": answer.get("valid_until"),
-            "checked": now,
-        }
+    remember(known, answers, now)
+    add_spellings(known, found)
+    for address in answers:
         pending.pop(address, None)
-        refused.pop(address, None)
+        refused.pop(address_to_ask(address), None)
     for address in unchecked:
         if address in malformed:
-            refused[address] = now
+            refused[address_to_ask(address)] = now
             pending.pop(address, None)
         else:
             pending.setdefault(address, now)
@@ -337,6 +336,50 @@ def load_state(path):
             return json.load(f)
     except FileNotFoundError:
         return {"until": None, "addresses": {}, "pending": {}, "quota_until": 0, "refused": {}}
+
+
+def by_api_form(state):
+    """The answers and refusals of the state by the address the API answers for. 1.1.1 kept them
+    by the address as written, so its state files are read the same way."""
+    known = {}
+    for address, entry in state["addresses"].items():
+        key = address_to_ask(address)
+        if key is None:
+            continue
+        spellings = set(entry.get("spellings", [address]))
+        if key in known:
+            spellings |= set(known[key]["spellings"])
+            if known[key]["checked"] > entry["checked"]:
+                entry = known[key]
+        known[key] = dict(entry, spellings=sorted(spellings))
+    refused = {}
+    for address, checked in state.get("refused", {}).items():
+        key = address_to_ask(address)
+        if key is not None:
+            refused[key] = max(checked, refused.get(key, checked))
+    state["addresses"], state["refused"] = known, refused
+    return known, refused
+
+
+def remember(known, answers, now):
+    """Keep the answers by the address the API answered for, with the spellings found."""
+    for address, answer in answers.items():
+        key = address_to_ask(address)
+        spellings = set((known.get(key) or {}).get("spellings", [])) | {address}
+        known[key] = {
+            "verdict": answer["verdict"],
+            "valid_until": answer.get("valid_until"),
+            "checked": now,
+            "spellings": sorted(spellings),
+        }
+
+
+def add_spellings(known, addresses):
+    """A known address found in another spelling gets its answer without a lookup."""
+    for address in addresses:
+        entry = known.get(address_to_ask(address))
+        if entry is not None and address not in entry["spellings"]:
+            entry["spellings"] = sorted({*entry["spellings"], address})
 
 
 def save_state(path, state):
@@ -785,10 +828,12 @@ def list_rules(known, now):
     """The list rules the addresses call for, by title."""
     wanted = {}
     for verdict, (level, title) in LIST_RULES.items():
+        # Every spelling the findings wrote, as the rule matches the text of source.ip.
         addresses = sorted(
-            address
+            spelling
             for address, entry in known.items()
             if entry["verdict"] == verdict and is_listed(entry, now)
+            for spelling in entry.get("spellings") or [address]
         )
         for part, start in enumerate(range(0, len(addresses), LIST_SIZE), 1):
             name = title if part == 1 else f"{title} (part {part})"
