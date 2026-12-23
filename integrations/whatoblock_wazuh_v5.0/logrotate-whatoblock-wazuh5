@@ -1,0 +1,9 @@
+/var/log/whatoblock/verdicts.ndjson {
+    daily
+    rotate 7
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 root root
+}

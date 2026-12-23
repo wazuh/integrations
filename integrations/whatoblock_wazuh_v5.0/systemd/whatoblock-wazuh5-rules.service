@@ -1,0 +1,9 @@
+[Unit]
+Description=Keep whatoblock IP Intelligence verdicts of recent Wazuh finding addresses in Sigma rules
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/whatoblock/wazuh5-rules.env
+ExecStart=/usr/local/bin/whatoblock-wazuh5 rules --indexer https://wazuh-indexer.example.org:9200 --ca-file /etc/whatoblock/indexer-ca.pem

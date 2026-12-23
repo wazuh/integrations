@@ -1,0 +1,9 @@
+[Unit]
+Description=Run whatoblock-wazuh5 rules every hour
+
+[Timer]
+OnCalendar=*-*-* *:20:00
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

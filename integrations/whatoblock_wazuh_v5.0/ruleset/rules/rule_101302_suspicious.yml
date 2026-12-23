@@ -1,0 +1,21 @@
+metadata:
+  title: "whatoblock: suspicious address {{threat.indicator.ip}}"
+  description: >-
+    The whatoblock IP Intelligence API answered suspicious for the source address of a recent finding:
+    context for an analyst, not an indicator.
+  author: whatoblock.com
+  references:
+    - https://whatoblock.com/documentation/ip-lookup-api
+enabled: true
+status: experimental
+level: medium
+logsource:
+  product: whatoblock
+  category: threat
+detection:
+  condition: selection and not expired
+  selection:
+    wazuh.integration.name: whatoblock
+    tags: "whatoblock:suspicious"
+  expired:
+    tags: "whatoblock:expired"

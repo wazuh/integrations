@@ -1,0 +1,21 @@
+metadata:
+  title: "whatoblock: malicious address {{threat.indicator.ip}}"
+  description: >-
+    The whatoblock IP Intelligence API answered malicious for the source address of a recent finding:
+    worth blocking or alerting on until the valid_until in message.
+  author: whatoblock.com
+  references:
+    - https://whatoblock.com/documentation/ip-lookup-api
+enabled: true
+status: experimental
+level: high
+logsource:
+  product: whatoblock
+  category: threat
+detection:
+  condition: selection and not expired
+  selection:
+    wazuh.integration.name: whatoblock
+    tags: "whatoblock:malicious"
+  expired:
+    tags: "whatoblock:expired"

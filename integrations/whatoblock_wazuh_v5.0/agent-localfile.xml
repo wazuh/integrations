@@ -1,0 +1,11 @@
+<!--
+  Add to /var/ossec/etc/ossec.conf on the Wazuh 5 agent of the host where whatoblock-wazuh5 enrich
+  runs, then restart the agent. ossec.conf can hold more than one <ossec_config> block, so this one
+  can go at the end of the file as it is.
+-->
+<ossec_config>
+  <localfile>
+    <log_format>json</log_format>
+    <location>/var/log/whatoblock/verdicts.ndjson</location>
+  </localfile>
+</ossec_config>
