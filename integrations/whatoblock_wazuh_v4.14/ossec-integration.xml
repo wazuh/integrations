@@ -1,0 +1,12 @@
+<!--
+  Add to /var/ossec/etc/ossec.conf on the manager. ossec.conf can hold more than one
+  <ossec_config> block, so this one can go at the end of the file as it is.
+-->
+<ossec_config>
+  <integration>
+    <name>custom-whatoblock</name>
+    <api_key>file:/var/ossec/etc/whatoblock.key</api_key>
+    <group>authentication_failed,authentication_success,attack,web</group>
+    <alert_format>json</alert_format>
+  </integration>
+</ossec_config>
