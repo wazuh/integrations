@@ -242,8 +242,13 @@ files, and promotes the changes. The decoder file moved to `ruleset/decoders/dec
 **enrich.** Each run reads the findings stamped since ten minutes before the end of the last run, because
 findings carry the time of their event and are written a minute or two after it. It looks up the public
 addresses in `source.ip` that were not looked up in the last hour (`POST /v1/ip`, batches of 50 sent a
-little over a second apart) and writes one line per address. Private and reserved addresses are not looked
-up. A rate limit or a 502, 503 or 504 answer is tried twice more after its `Retry-After` (up to 60
+little over a second apart) and writes one line per address. Addresses that are not globally routable
+are not looked up, judged by the same table as the API: private, shared, loopback, link local,
+multicast, reserved, benchmarking and documentation ranges, and IPv6 outside `2000::/3`. An IPv4 address
+written as IPv6 (`::ffff:192.0.2.1`) is looked up as IPv4, and so is the IPv4 address inside a NAT64
+(`64:ff9b::/96`), 6to4 (`2002::/16`) or Teredo (`2001::/32`) address. Two spellings of one address are
+looked up once. An address with a zone (`fe80::1%eth0`) is skipped, as the API refuses it.
+A rate limit or a 502, 503 or 504 answer is tried twice more after its `Retry-After` (up to 60
 seconds), and a batch that still fails leaves its addresses and the rest as not checked for the next run.
 A batch refused as too large (413) is split in half and sent again, down to single addresses.
 Redirects are never followed, so the key goes to the API host only: a 3xx answer is an error such as
@@ -297,7 +302,7 @@ detector at them. A run that changes no list promotes nothing.
 | suspicious | while its `valid_until` lies ahead | `whatoblock list: suspicious source 203.0.113.64` | medium |
 | known_service | for a day after the lookup | `whatoblock list: known service 198.51.100.11` | informational |
 | not_seen | no | none | |
-| not checked | the earlier entry stays, the next run tries again | | |
+| not checked | the earlier entry stays, the next run tries again, after an hour for `bad_response` | | |
 
 The list rules match `source.ip` of the events in every `wazuh-events-v5-*` data stream but unclassified.
 
@@ -383,7 +388,7 @@ Manager and indexer answers recorded from Wazuh 5.0.0).
 ### Provenance and Maintenance
 
 * Original source: [github.com/Whatoblock-com/integrations](https://github.com/Whatoblock-com/integrations),
-  folder `wazuh5`, release v1.1.1. The files here are the same script, content and units. The content
+  folder `wazuh5`, release v1.1.2. The files here are the same script, content and units. The content
   folder is named `ruleset` here instead of `content`, which is why `install` gets `--content ruleset`.
 * Adapted by: whatoblock.
 * Tested versions: Wazuh 5.0.0 manager, indexer and dashboard (wazuh-docker, single node), Wazuh 5.0.0
