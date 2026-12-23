@@ -13,9 +13,11 @@ waits too. A run takes DEADLINE_SECONDS at most, waits and retries included, and
 that the next alerts would meet as well the API is left alone for a while (see PAUSE_SECONDS).
 """
 
+import contextlib
 import ipaddress
 import json
 import os
+import signal
 import sqlite3
 import sys
 import time
@@ -26,7 +28,7 @@ from socket import AF_UNIX, SOCK_DGRAM, socket
 import requests
 import urllib3
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 WAZUH_PATH = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 LOG_FILE = f"{WAZUH_PATH}/logs/integrations.log"
 SOCKET_ADDR = f"{WAZUH_PATH}/queue/sockets/queue"
@@ -56,6 +58,54 @@ PAUSE_SECONDS = {
 MAX_PAUSE_SECONDS = 86400
 # An answer longer than this is refused as bad_response.
 MAX_ANSWER_BYTES = 1048576
+# The longest address the API takes.
+MAX_ADDRESS_LENGTH = 45
+
+# Globally routable as the API judges it, so an address the API would answer not_globally_routable
+# never leaves the network: the IANA special purpose blocks that are not globally reachable,
+# multicast, and for IPv6 everything outside global unicast 2000::/3 but the NAT64 prefix
+# 64:ff9b::/96. The most specific block holding an address decides, so the globally reachable
+# entries inside a larger block stay routable.
+SPECIAL_BLOCKS = [
+    ("0.0.0.0/8", False),  # this network
+    ("10.0.0.0/8", False),  # private use
+    ("100.64.0.0/10", False),  # shared address space
+    ("127.0.0.0/8", False),  # loopback
+    ("169.254.0.0/16", False),  # link local
+    ("172.16.0.0/12", False),  # private use
+    ("192.0.0.0/24", False),  # IETF protocol assignments
+    ("192.0.0.9/32", True),  # port control protocol anycast
+    ("192.0.0.10/32", True),  # TURN anycast
+    ("192.0.2.0/24", False),  # documentation
+    ("192.168.0.0/16", False),  # private use
+    ("198.18.0.0/15", False),  # benchmarking
+    ("198.51.100.0/24", False),  # documentation
+    ("203.0.113.0/24", False),  # documentation
+    ("224.0.0.0/4", False),  # multicast
+    ("240.0.0.0/4", False),  # reserved
+    ("255.255.255.255/32", False),  # limited broadcast
+    ("::/0", False),  # outside global unicast, such as loopback, unique local and link local
+    ("64:ff9b::/96", True),  # NAT64, looked up as the IPv4 address it carries
+    ("2000::/3", True),  # global unicast
+    ("2001::/23", False),  # IETF protocol assignments
+    ("2001::/32", True),  # Teredo, looked up as the IPv4 address it carries
+    ("2001:1::1/128", True),  # port control protocol anycast
+    ("2001:1::2/128", True),  # TURN anycast
+    ("2001:1::3/128", True),  # DNS SD service registration protocol anycast
+    ("2001:2::/48", False),  # benchmarking
+    ("2001:3::/32", True),  # AMT
+    ("2001:4:112::/48", True),  # AS112
+    ("2001:10::/28", False),  # deprecated ORCHID
+    ("2001:20::/28", True),  # ORCHIDv2
+    ("2001:30::/28", True),  # drone remote ID
+    ("2001:db8::/32", False),  # documentation
+    ("3fff::/20", False),  # documentation
+]
+SPECIAL_BLOCKS = sorted(
+    ((ipaddress.ip_network(block), routable) for block, routable in SPECIAL_BLOCKS),
+    key=lambda rule: -rule[0].prefixlen,
+)
+NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
 ALERT_INDEX = 1
 APIKEY_INDEX = 2
@@ -63,6 +113,10 @@ HOOK_URL_INDEX = 3
 TIMEOUT_INDEX = 6
 
 debug_enabled = False
+
+
+class DeadlinePassed(BaseException):
+    """The run reached DEADLINE_SECONDS while it waited for the API."""
 
 
 class LookupFailed(Exception):
@@ -106,7 +160,11 @@ def main(args):
     timeout = int(args[TIMEOUT_INDEX]) if len(args) > TIMEOUT_INDEX else 10
 
     with open(args[ALERT_INDEX]) as f:
-        alert = json.load(f)
+        try:
+            alert = json.load(f)
+        except (ValueError, RecursionError):
+            log("# Error: the alert file is not JSON that can be read")
+            return
     try:
         cache = Cache(CACHE_FILE)
     except sqlite3.Error as e:
@@ -157,14 +215,11 @@ def enrich(alert, api_key, url, fields, timeout, cache, now=None):
     if not found:
         debug("# No address in the alert")
         return None
-    address, field = found
-    ip = ipaddress.ip_address(address)
-    if ip.version == 6 and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped  # ::ffff:192.0.2.1 as logged by dual stack services
-    if not is_public(ip):
-        debug(f"# {address} is not a public address")
+    value, field = found
+    address = address_to_ask(value)
+    if address is None:
+        debug(f"# {value} is not a public address")
         return None
-    address = str(ip)
 
     result = check(address, api_key, url, timeout, cache, now)
     if result["lookup"] == "ok":
@@ -180,8 +235,41 @@ def enrich(alert, api_key, url, fields, timeout, cache, now=None):
     return {"integration": "whatoblock", "whatoblock": result}
 
 
+def address_to_ask(value):
+    """The address to look up for `value`, or None when it is not looked up.
+
+    As the API reads it: ::ffff:192.0.2.1, as dual stack services log it, is 192.0.2.1, and a NAT64,
+    6to4 or Teredo address is the IPv4 address it carries. An address with a zone (fe80::1%eth0) is
+    refused, as the API refuses it. Addresses that are not globally routable are not looked up.
+    """
+    if not isinstance(value, str) or "%" in value or len(value) > MAX_ADDRESS_LENGTH:
+        return None
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if ip.version == 6:
+        ip = ip.ipv4_mapped or embedded_ipv4(ip) or ip
+    return str(ip) if is_public(ip) else None
+
+
+def embedded_ipv4(ip):
+    """The IPv4 address inside a NAT64 (64:ff9b::/96), 6to4 (2002::/16) or Teredo (2001::/32)
+    address, or None."""
+    if ip in NAT64:
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    if ip.sixtofour:
+        return ip.sixtofour
+    return ip.teredo[1] if ip.teredo else None
+
+
 def is_public(ip):
-    return ip.is_global
+    """Whether the API looks up `ip`: the most specific special block holding it decides. An
+    IPv4 address in none of them is routable (every IPv6 address is in ::/0)."""
+    for network, routable in SPECIAL_BLOCKS:
+        if ip in network:
+            return routable
+    return True
 
 
 def find_address(alert, fields):
@@ -272,27 +360,29 @@ def lookup(address, api_key, url, timeout, deadline):
         left = deadline - time.monotonic()
         if left < 1:
             break
+        response = None
         try:
-            # Redirects are not followed: the key header would go to the host redirected to.
-            response = requests.get(
-                f"{url}/v1/ip/{address}",
-                headers=headers,
-                timeout=min(timeout, left),
-                allow_redirects=False,
-                stream=True,
-            )
+            # The deadline holds for the whole request, the answer read included: the timeout
+            # alone bounds each read of the socket, not an answer that trickles in.
+            with time_limit(left):
+                # Redirects are not followed: the key header would go to the host redirected to.
+                response = requests.get(
+                    f"{url}/v1/ip/{address}",
+                    headers=headers,
+                    timeout=min(timeout, left),
+                    allow_redirects=False,
+                    stream=True,
+                )
+                body = read_json(response)
+        except DeadlinePassed:
+            failure = LookupFailed("timeout")
+            break
         except requests.RequestException as e:
             failure = LookupFailed("timeout" if timed_out(e) else "connection_failed")
-            if not_sent(e):
+            if response is None and not_sent(e):
                 continue
             # The request may have reached the API, which counts a lookup even when its answer
-            # never arrives: asking again could count the address twice.
-            break
-        try:
-            body = read_json(response)
-        except requests.RequestException as e:
-            # The answer broke off or stalled while it was read: the lookup was counted.
-            failure = LookupFailed("timeout" if timed_out(e) else "connection_failed")
+            # never arrives or breaks off while it is read: asking again could count it twice.
             break
         if 300 <= response.status_code < 400:
             failure = LookupFailed(f"http_{response.status_code}", status=response.status_code)
@@ -311,6 +401,28 @@ def lookup(address, api_key, url, timeout, deadline):
             break
         time.sleep(wait)
     raise failure
+
+
+@contextlib.contextmanager
+def time_limit(seconds):
+    """Raise DeadlinePassed when the block runs longer than `seconds`, also in the middle of a
+    read. integratord runs the integration as its own process, so SIGALRM is free to use."""
+    try:
+        previous = signal.signal(signal.SIGALRM, deadline_passed)
+    except ValueError:
+        # Not the main thread of the process: only the request timeout applies.
+        yield
+        return
+    signal.setitimer(signal.ITIMER_REAL, max(seconds, 0.001))
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, signal.SIG_DFL if previous is None else previous)
+
+
+def deadline_passed(signum, frame):
+    raise DeadlinePassed
 
 
 def not_sent(error):
@@ -341,7 +453,8 @@ def read_json(response):
         chunks.append(chunk)
     try:
         return json.loads(b"".join(chunks))
-    except ValueError:
+    except (ValueError, RecursionError):
+        # RecursionError: nested deeper than Python parses.
         return None
 
 
@@ -403,16 +516,21 @@ def valid_entry(entry):
 
 
 def error_code(response, body):
-    if not isinstance(body, dict):
-        return f"http_{response.status_code}"
-    return body.get("code") or body.get("error") or f"http_{response.status_code}"
+    """The error code of the answer, a string, or http_<status> when it names none."""
+    if isinstance(body, dict):
+        for key in ("code", "error"):
+            if isinstance(body.get(key), str) and body[key]:
+                return body[key]
+    return f"http_{response.status_code}"
 
 
 def retry_after(response):
+    """The Retry-After of the answer in seconds, or None when it has none that can be used."""
     try:
-        return int(response.headers["Retry-After"])
+        wait = int(response.headers["Retry-After"])
     except (KeyError, ValueError):
         return None
+    return wait if wait >= 0 else None
 
 
 def summarise(answer):

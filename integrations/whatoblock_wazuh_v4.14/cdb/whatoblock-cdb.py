@@ -29,7 +29,7 @@ from datetime import datetime
 import requests
 import urllib3
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 API_URL = "https://api.whatoblock.com"
 WAZUH_API_URL = "https://localhost:55000"
 # The smallest plan's addresses per request. Larger plans can raise it with --batch-size.
@@ -45,6 +45,54 @@ MAX_RETRY_AFTER = 60
 # The API takes about one request a second per account: batches are sent no closer than this.
 REQUEST_INTERVAL = 1.1
 ATTEMPTS = 3
+# The longest address the API takes.
+MAX_ADDRESS_LENGTH = 45
+
+# Globally routable as the API judges it, so an address the API would answer not_globally_routable
+# never leaves the network: the IANA special purpose blocks that are not globally reachable,
+# multicast, and for IPv6 everything outside global unicast 2000::/3 but the NAT64 prefix
+# 64:ff9b::/96. The most specific block holding an address decides, so the globally reachable
+# entries inside a larger block stay routable.
+SPECIAL_BLOCKS = [
+    ("0.0.0.0/8", False),  # this network
+    ("10.0.0.0/8", False),  # private use
+    ("100.64.0.0/10", False),  # shared address space
+    ("127.0.0.0/8", False),  # loopback
+    ("169.254.0.0/16", False),  # link local
+    ("172.16.0.0/12", False),  # private use
+    ("192.0.0.0/24", False),  # IETF protocol assignments
+    ("192.0.0.9/32", True),  # port control protocol anycast
+    ("192.0.0.10/32", True),  # TURN anycast
+    ("192.0.2.0/24", False),  # documentation
+    ("192.168.0.0/16", False),  # private use
+    ("198.18.0.0/15", False),  # benchmarking
+    ("198.51.100.0/24", False),  # documentation
+    ("203.0.113.0/24", False),  # documentation
+    ("224.0.0.0/4", False),  # multicast
+    ("240.0.0.0/4", False),  # reserved
+    ("255.255.255.255/32", False),  # limited broadcast
+    ("::/0", False),  # outside global unicast, such as loopback, unique local and link local
+    ("64:ff9b::/96", True),  # NAT64, looked up as the IPv4 address it carries
+    ("2000::/3", True),  # global unicast
+    ("2001::/23", False),  # IETF protocol assignments
+    ("2001::/32", True),  # Teredo, looked up as the IPv4 address it carries
+    ("2001:1::1/128", True),  # port control protocol anycast
+    ("2001:1::2/128", True),  # TURN anycast
+    ("2001:1::3/128", True),  # DNS SD service registration protocol anycast
+    ("2001:2::/48", False),  # benchmarking
+    ("2001:3::/32", True),  # AMT
+    ("2001:4:112::/48", True),  # AS112
+    ("2001:10::/28", False),  # deprecated ORCHID
+    ("2001:20::/28", True),  # ORCHIDv2
+    ("2001:30::/28", True),  # drone remote ID
+    ("2001:db8::/32", False),  # documentation
+    ("3fff::/20", False),  # documentation
+]
+SPECIAL_BLOCKS = sorted(
+    ((ipaddress.ip_network(block), routable) for block, routable in SPECIAL_BLOCKS),
+    key=lambda rule: -rule[0].prefixlen,
+)
+NAT64 = ipaddress.ip_network("64:ff9b::/96")
 # Wazuh names the dated alerts files with English month abbreviations whatever the locale.
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
@@ -128,7 +176,7 @@ def main(argv=None):
     due = [
         address
         for address in dict.fromkeys(state["pending"] + addresses)
-        if is_global(address)
+        if address_to_ask(address)
         and not checked_lately(known.get(address), now)
         and address not in refused
     ]
@@ -227,7 +275,7 @@ def read_lines(f, fields, addresses):
         read += len(line)
         try:
             alert = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         for field in fields:
             value = alert
@@ -277,19 +325,41 @@ def dated_file(path, inode):
     return None
 
 
-def canonical(address):
-    """The address to send: ::ffff:192.0.2.1, as dual stack services log it, is 192.0.2.1."""
-    ip = ipaddress.ip_address(address)
-    if ip.version == 6 and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
-    return str(ip)
+def address_to_ask(value):
+    """The address to look up for `value`, or None when it is not looked up.
 
-
-def is_global(address):
+    As the API reads it: ::ffff:192.0.2.1, as dual stack services log it, is 192.0.2.1, and a NAT64,
+    6to4 or Teredo address is the IPv4 address it carries. An address with a zone (fe80::1%eth0) is
+    refused, as the API refuses it. Addresses that are not globally routable are not looked up.
+    """
+    if not isinstance(value, str) or "%" in value or len(value) > MAX_ADDRESS_LENGTH:
+        return None
     try:
-        return ipaddress.ip_address(canonical(address)).is_global
+        ip = ipaddress.ip_address(value)
     except ValueError:
-        return False
+        return None
+    if ip.version == 6:
+        ip = ip.ipv4_mapped or embedded_ipv4(ip) or ip
+    return str(ip) if is_public(ip) else None
+
+
+def embedded_ipv4(ip):
+    """The IPv4 address inside a NAT64 (64:ff9b::/96), 6to4 (2002::/16) or Teredo (2001::/32)
+    address, or None."""
+    if ip in NAT64:
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    if ip.sixtofour:
+        return ip.sixtofour
+    return ip.teredo[1] if ip.teredo else None
+
+
+def is_public(ip):
+    """Whether the API looks up `ip`: the most specific special block holding it decides. An
+    IPv4 address in none of them is routable (every IPv6 address is in ::/0)."""
+    for network, routable in SPECIAL_BLOCKS:
+        if ip in network:
+            return routable
+    return True
 
 
 def checked_lately(entry, now):
@@ -359,7 +429,7 @@ def lookup(addresses, api_key, batch_size, url=API_URL):
     # The same address can be written more than one way: answer each spelling.
     spellings = {}
     for address in addresses:
-        spellings.setdefault(canonical(address), []).append(address)
+        spellings.setdefault(address_to_ask(address), []).append(address)
     addresses = list(spellings)
     session = requests.Session()
     session.headers.update(
@@ -373,6 +443,10 @@ def lookup(addresses, api_key, batch_size, url=API_URL):
     def mark(batch, reason):
         for address in batch:
             unchecked.update(dict.fromkeys(spellings[address], reason))
+
+    def hold(batch):
+        for address in batch:
+            malformed.update(spellings[address])
 
     pacer = Pacer()
     queue = [
@@ -391,10 +465,14 @@ def lookup(addresses, api_key, batch_size, url=API_URL):
             if e.status == 413:
                 mark(batch, "batch_too_large")
                 continue
+            if e.code == "bad_response" and e.status == 200:
+                # Answered and counted, but not usable: held for an hour like a bad entry.
+                hold(batch)
             mark(batch + [address for later in queue for address in later], e.code)
             break
         except (KeyError, TypeError, AttributeError):
             print("lookup failed: bad_response: unexpected answer", file=sys.stderr)
+            hold(batch)
             mark(batch + [address for later in queue for address in later], "bad_response")
             break
         for address in batch:
@@ -403,7 +481,7 @@ def lookup(addresses, api_key, batch_size, url=API_URL):
                 answers.update(dict.fromkeys(spellings[address], entry))
             elif entry is None or entry == "bad_response":
                 mark([address], "bad_response")
-                malformed.update(spellings[address])
+                hold([address])
             else:
                 mark([address], entry)
         if "quota_exhausted" in found.values():
@@ -416,10 +494,11 @@ def lookup(addresses, api_key, batch_size, url=API_URL):
 def entries_by_address(body):
     """The entries of a batch answer by the address as sent: an answer, an error code, or
     "bad_response" for an answer that is not what the API sends."""
-    found = {}
+    found, by_ip = {}, {}
     for entry in body["results"]:
         if not isinstance(entry, dict):
             continue
+        # By input when the answer has one, else by ip: ip is the address as the API writes it.
         sent = entry.get("input") or entry.get("ip")
         if not isinstance(sent, str):
             continue
@@ -427,11 +506,23 @@ def entries_by_address(body):
             found[sent] = entry["error"]
         else:
             found[sent] = entry if valid_entry(entry) else "bad_response"
+        if isinstance(entry.get("ip"), str):
+            by_ip.setdefault(entry["ip"], found[sent])
     errors = body.get("errors")
     for entry in errors if isinstance(errors, list) else []:
         if isinstance(entry, dict) and isinstance(entry.get("input"), str):
             error = entry.get("error")
             found[entry["input"]] = error if isinstance(error, str) else "bad_response"
+    # Another spelling of an address already in the batch is answered in duplicates only.
+    duplicates = body.get("duplicates")
+    for entry in duplicates if isinstance(duplicates, list) else []:
+        if (
+            isinstance(entry, dict)
+            and isinstance(entry.get("input"), str)
+            and isinstance(entry.get("ip"), str)
+            and entry["ip"] in by_ip
+        ):
+            found.setdefault(entry["input"], by_ip[entry["ip"]])
     return found
 
 
@@ -528,15 +619,12 @@ def post_batch(session, url, ips, pacer):
             raise ApiError(f"http_{response.status_code}", "redirects are not followed")
         if response.status_code == 200:
             if not isinstance(body, dict) or not isinstance(body.get("results"), list):
-                raise ApiError("bad_response", "the answer is not the expected JSON")
+                raise ApiError("bad_response", "the answer is not the expected JSON", 200)
             return body
         if not isinstance(body, dict):
             body = {}
-        code = body.get("code") or body.get("error") or f"http_{response.status_code}"
-        try:
-            wait = int(response.headers["Retry-After"])
-        except (KeyError, ValueError):
-            wait = None
+        code = error_code(response.status_code, body)
+        wait = retry_after(response)
         retryable = (response.status_code == 429 and code == "rate_limited") or (
             response.status_code in (502, 503, 504)
         )
@@ -548,7 +636,25 @@ def post_batch(session, url, ips, pacer):
             time.sleep(delay)
             pacer.last = None  # Retry-After is the wait the API asks for
             continue
-        raise ApiError(code, body.get("message", ""), response.status_code)
+        message = body.get("message")
+        raise ApiError(code, message if isinstance(message, str) else "", response.status_code)
+
+
+def error_code(status, body):
+    """The error code of the answer, a string, or http_<status> when it names none."""
+    for key in ("code", "error"):
+        if isinstance(body.get(key), str) and body[key]:
+            return body[key]
+    return f"http_{status}"
+
+
+def retry_after(response):
+    """The Retry-After of the answer in seconds, or None when it has none that can be used."""
+    try:
+        wait = int(response.headers["Retry-After"])
+    except (KeyError, ValueError):
+        return None
+    return wait if wait >= 0 else None
 
 
 def allowed_url(url):
@@ -571,7 +677,8 @@ def read_json(response, limit):
         chunks.append(chunk)
     try:
         return json.loads(b"".join(chunks))
-    except ValueError:
+    except (ValueError, RecursionError):
+        # RecursionError: nested deeper than Python parses.
         return None
 
 
@@ -596,7 +703,10 @@ def reload_ruleset(url, user, password):
         timeout=60,
     )
     response.raise_for_status()
-    failed = response.json()["data"]["failed_items"]
+    try:
+        failed = response.json()["data"]["failed_items"]
+    except (ValueError, RecursionError, KeyError, TypeError) as e:
+        raise RuntimeError("the server API answer is not the expected JSON") from e
     if failed:
         raise RuntimeError(f"ruleset reload failed: {failed}")
 

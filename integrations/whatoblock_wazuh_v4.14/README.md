@@ -231,8 +231,12 @@ With wazuh-docker, remove the block or the line from `wazuh_manager.conf`, the f
 
 1. A rule fires for an alert of one of the groups in `<group>`.
 2. integratord runs `custom-whatoblock` with the alert. The script reads the address from `data.srcip` (or
-   the `fields` you set) and skips private and reserved addresses and alerts without an address. An IPv4
-   address written as IPv6 (`::ffff:192.0.2.1`) is looked up as IPv4.
+   the `fields` you set) and skips alerts without an address. Addresses that are not globally routable
+   are not looked up, judged by the same table as the API: private, shared, loopback, link local,
+   multicast, reserved, benchmarking and documentation ranges, and IPv6 outside `2000::/3`. An IPv4
+   address written as IPv6 (`::ffff:192.0.2.1`) is looked up as IPv4, and so is the IPv4 address inside
+   a NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`) or Teredo (`2001::/32`) address. An address with a zone
+   (`fe80::1%eth0`) is skipped, as the API refuses it.
 3. It looks the address up with `GET /v1/ip/<address>`, keeps the answer for up to an hour in
    `/var/ossec/tmp/whatoblock-cache.db`, and writes a new event to the analysisd queue:
    `{"integration": "whatoblock", "whatoblock": {...}}`.
@@ -269,8 +273,9 @@ which names the reason in `data.whatoblock.error`:
 | `invalid_ip` and other refusals | The API refused this address only | not paused |
 
 integratord runs one integration at a time and waits for it, so a slow lookup holds back every alert
-behind it. Each run ends within 20 seconds: the request timeout is the `<timeout>` of the integration, a connection
-that could not be made is tried once more, a late or broken answer is not asked for again (the API
+behind it. Each run ends within 20 seconds, the answer read included: a lookup still running then is
+stopped and sent as `timeout`. Within that time the request timeout is the `<timeout>` of the
+integration, a connection that could not be made is tried once more, a late or broken answer is not asked for again (the API
 counts it all the same), and a
 `Retry-After` of up to 3 seconds is waited for once. During a pause, alerts are sent as not checked at
 once, without a call to the API, so an outage or a used up allowance does not hold back the queue.
@@ -296,7 +301,7 @@ once, without a call to the API, so an outage or a used up allowance does not ho
 | suspicious | While its `valid_until` lies ahead | 101311, level 7 |
 | known_service | For a day after the lookup | 101312, level 2, which quiets failed logins, web and attack alerts. Never applied to a successful login |
 | not_seen | Not listed | none |
-| not checked | The earlier line stays, the next run tries again | none |
+| not checked | The earlier line stays, the next run tries again, after an hour for `bad_response` | none |
 
 Limits to know:
 
@@ -389,7 +394,7 @@ of analysisd and recorded API answers).
 ### Provenance and Maintenance
 
 * Original source: [github.com/Whatoblock-com/integrations](https://github.com/Whatoblock-com/integrations),
-  folder `wazuh`, release v1.1.1. The files here are the same scripts and rules, with this README in the
+  folder `wazuh`, release v1.1.2. The files here are the same scripts and rules, with this README in the
   template of this repository.
 * Adapted by: whatoblock.
 * Tested versions: Wazuh manager 4.14.12 and 4.14.11 (wazuh-docker) with its bundled Python 3.10,
