@@ -8,8 +8,8 @@
   to whisper.*); query them as data.whisper.* only in OpenSearch/the dashboard. Verdict/level
   matches are pcre2-anchored so a value can never substring-collide (osmatch default).
 
-  Rule ids 100500-100509 (custom range, above the built-in ceiling of 99999; the agent-activity
-  log source uses the adjacent 100510-100549 band). The
+  Rule ids 100500-100509 and 100550-100559 (custom range, above the built-in ceiling of 99999; the
+  agent-activity log source uses the band between them, 100510-100549). The
   `whisper_enrichment` group is the loop guard: it MUST NOT appear in the <integration>
   trigger filter, so an enrichment alert can never re-invoke the integration (mapping §8).
   no_full_log keeps the (up to 60 KB) injected JSON envelope out of each alert's full_log —
@@ -18,9 +18,13 @@
 -->
 <group name="whisper,whisper_enrichment,">
 
-  <!-- Base classifier: level 0 = decode + tag only, no alert of its own -->
+  <!-- Base classifier: level 0 = decode + tag only, no alert of its own.
+       The location is the one the connector sends its events from: `custom-whisper` for the manager,
+       `(name) ip->custom-whisper` for an agent. The integration field alone proves nothing, because
+       every JSON log can carry it. Keep both ends anchored: a file name can end in `custom-whisper`. -->
   <rule id="100500" level="0">
     <decoded_as>json</decoded_as>
+    <location type="pcre2">^(?:(?:\[\d+\] )?\([^)]+\) [^\s>]+->)?custom-whisper$</location>
     <field name="integration" type="pcre2">^custom-whisper$</field>
     <description>Whisper enrichment event</description>
   </rule>
@@ -61,21 +65,67 @@
   <rule id="100504" level="3">
     <if_sid>100500</if_sid>
     <field name="whisper.verdict" type="pcre2">^unknown$</field>
-    <description>Whisper: no graph data for $(whisper.ioc)</description>
+    <description>Whisper: no threat verdict for $(whisper.ioc)</description>
     <options>no_full_log</options>
     <group>whisper_unknown,</group>
   </rule>
 
-  <!-- Opt-in TLS-fingerprint enrichment (#32). A Cobalt Strike default JARM is a strong C2
-       indicator the threat feeds routinely miss (~97% of emitters read clean), so it escalates
-       INDEPENDENT of verdict — the verdict for such an IP is usually 'unknown'. Fires only when
-       the tls_fingerprint enrichment is enabled AND the IP is in the JARM catalog. -->
-  <rule id="100506" level="12">
-    <if_sid>100500</if_sid>
-    <field name="whisper.tls.family" type="pcre2">^cobalt-strike-default$</field>
-    <description>Whisper: $(whisper.ioc) emits a Cobalt Strike default JARM fingerprint (possible C2)</description>
+  <!-- The three rules below refine a verdict rule: they hang off it, so they replace its alert and
+       never add a second one. Each is at least as severe as the verdicts it refines. -->
+
+  <!-- A TLS fingerprint seen with a named malware family: from the opt-in tls_fingerprint
+       enrichment of an IP, or from the JA3 of a Suricata TLS alert. Level 7 and not higher, because
+       unrelated programs can share a TLS setup: it is a lead, not proof. A known_bad IP keeps its own,
+       higher alert. The family `unknown` raises nothing. -->
+  <rule id="100506" level="7">
+    <if_sid>100502, 100503, 100504</if_sid>
+    <field name="whisper.tls.family" type="pcre2">^(?!unknown$).+</field>
+    <description>Whisper: $(whisper.ioc) has a TLS fingerprint seen with $(whisper.tls.family)</description>
     <options>no_full_log</options>
     <group>whisper_c2,</group>
+  </rule>
+
+  <!-- Registered in the last 30 days: whois.age_days is 0-29. Not present when there is no date. -->
+  <rule id="100507" level="8">
+    <if_sid>100502, 100503, 100504</if_sid>
+    <field name="whisper.whois.age_days" type="pcre2">^(?:\d|[12]\d)$</field>
+    <description>Whisper: $(whisper.ioc) was registered $(whisper.whois.age_days) days ago ($(whisper.verdict))</description>
+    <options>no_full_log</options>
+    <group>whisper_new_domain,</group>
+  </rule>
+
+  <!-- The graph names a threat actor. A CRITICAL known_bad keeps level 14 (rule 100505). -->
+  <rule id="100508" level="12">
+    <if_sid>100501, 100502</if_sid>
+    <field name="whisper.threat_context.actors" type="pcre2">\w</field>
+    <description>Whisper: $(whisper.ioc) is linked to $(whisper.threat_context.actors) ($(whisper.verdict))</description>
+    <options>no_full_log</options>
+    <group>whisper_threat_actor,</group>
+  </rule>
+
+  <!-- CVEs have their own branch: "KNOWN BAD" is the wrong word for a vulnerability. Level 0 rules
+       are tried first, so a CVE event never reaches the verdict rules above, and one that is neither
+       exploited nor severe raises no alert. -->
+  <rule id="100509" level="0">
+    <if_sid>100500</if_sid>
+    <field name="whisper.type" type="pcre2">^cve$</field>
+    <description>Whisper vulnerability event</description>
+  </rule>
+
+  <rule id="100550" level="12">
+    <if_sid>100509</if_sid>
+    <field name="whisper.cve.known_exploited" type="pcre2">^true$</field>
+    <description>Whisper: $(whisper.ioc) is known to be exploited ($(whisper.level))</description>
+    <options>no_full_log</options>
+    <group>whisper_known_exploited,</group>
+  </rule>
+
+  <rule id="100551" level="3">
+    <if_sid>100509</if_sid>
+    <field name="whisper.level" type="pcre2">^(?:HIGH|CRITICAL)$</field>
+    <description>Whisper: $(whisper.ioc) is rated $(whisper.level), no known exploitation</description>
+    <options>no_full_log</options>
+    <group>whisper_vulnerability,</group>
   </rule>
 
 </group>

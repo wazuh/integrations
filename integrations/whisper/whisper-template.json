@@ -21,10 +21,7 @@
                   "number": { "type": "long", "ignore_malformed": true },
                   "reputation": {
                     "properties": {
-                      "threatDensityScore": { "type": "float", "ignore_malformed": true },
-                      "graphMetricsScore": { "type": "float", "ignore_malformed": true },
-                      "historicalScore": { "type": "float", "ignore_malformed": true },
-                      "prefixAgeScore": { "type": "float", "ignore_malformed": true }
+                      "score": { "type": "float", "ignore_malformed": true }
                     }
                   }
                 }
@@ -40,6 +37,20 @@
                 "properties": {
                   "cluster_size": { "type": "long", "ignore_malformed": true },
                   "count": { "type": "long", "ignore_malformed": true }
+                }
+              },
+              "whois": {
+                "properties": {
+                  "created": { "type": "date", "ignore_malformed": true },
+                  "age_days": { "type": "long", "ignore_malformed": true }
+                }
+              },
+              "cve": {
+                "properties": {
+                  "known_exploited": { "type": "boolean" },
+                  "ransomware": { "type": "boolean" },
+                  "epss": { "type": "float", "ignore_malformed": true },
+                  "cvss": { "type": "float", "ignore_malformed": true }
                 }
               },
               "threat_feed": {
