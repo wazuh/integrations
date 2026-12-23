@@ -289,7 +289,8 @@ once, without a call to the API, so an outage or a used up allowance does not ho
    `logs/alerts/<year>/<month>/ossec-alerts-<day>.json` or its `.gz`, so no alert is missed when the
    manager starts a new file. The first run reads the whole of today's file.
 2. It rewrites `etc/lists/whatoblock` when it changed, one line per address, `address:verdict`. IPv6 keys
-   are quoted. Answers are kept in `/var/ossec/var/whatoblock-cdb.json`.
+   are quoted. A list key matches only the same text, so every spelling the alerts wrote gets a line,
+   and all spellings of one address share one lookup an hour. Answers are kept in `/var/ossec/var/whatoblock-cdb.json`.
 3. With `--reload` it asks analysisd to reload the ruleset through the Wazuh server API
    (`PUT /manager/analysisd/reload`).
 4. Rules 101310 to 101312 match alerts of the groups `authentication_failed`, `authentication_success`,
@@ -301,7 +302,7 @@ once, without a call to the API, so an outage or a used up allowance does not ho
 | suspicious | While its `valid_until` lies ahead | 101311, level 7 |
 | known_service | For a day after the lookup | 101312, level 2, which quiets failed logins, web and attack alerts. Never applied to a successful login |
 | not_seen | Not listed | none |
-| not checked | The earlier line stays, the next run tries again, after an hour for `bad_response` | none |
+| not checked | The earlier line stays and the next run tries again. After `bad_response` the address is asked for again only when an alert or `--file` names it an hour later or more | none |
 
 Limits to know:
 
