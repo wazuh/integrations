@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """custom-whisper — Whisper enrichment integration for Wazuh (Pattern A).
 
-Runs on the manager under wazuh-integratord. Extracts network IOCs (IPv4/IPv6/domain)
-from the triggering alert, enriches them from the Whisper infrastructure graph, and
+Runs on the manager under wazuh-integratord. Extracts indicators (IPv4/IPv6/domain, file hash,
+CVE, JA3, and opt-in URL) from the triggering alert, enriches them from the Whisper infrastructure graph, and
 writes the result back as a new alert via the analysisd queue socket.
 
 Contracts implemented here (do not drift — the acceptance tests grep for them):
@@ -27,6 +27,9 @@ import socket
 import sqlite3
 import sys
 import time
+import unicodedata
+from datetime import date, datetime, timezone
+from urllib.parse import quote, urlsplit
 
 # Shared stdlib HTTP/TLS/auth client — the WAF-safe UA, CA-bundle resolution, retry taxonomy,
 # Whisper* exceptions, IOC primitives and config resolvers live here so the connector and the
@@ -39,6 +42,7 @@ from whisper_client import (
     WhisperDeadlineError,
     WhisperError,
     WhisperQueryError,
+    WhisperRateLimitError,
     WhisperTransportError,
     classify_domain,
     extract_url_host,
@@ -74,6 +78,7 @@ ERR_INVALID_JSON = 7
 ERR_AUTH = 8  # terminal auth failure (TC-12)
 
 INTEGRATION_NAME = 'custom-whisper'
+ENRICHMENT_GROUP = 'whisper_enrichment'  # carried by every alert of whisper_rules.xml
 
 # Wazuh home is one level up from integrations/. realpath (not abspath) so a symlinked
 # install still resolves inside /var/ossec — mirrors the stock virustotal.py idiom.
@@ -91,15 +96,40 @@ DEFAULT_DEDUP_TTL = 3600  # seconds — mapping §7.4
 # checked before every IOC and threaded into every query (timeouts + backoff shrink to what's
 # left). <options> "deadline" / WHISPER_DEADLINE, seconds.
 DEFAULT_DEADLINE = 20
-# The most IOCs enriched from a single alert (each is up to ~9 graph queries) — bounds the worst
+# The most IOCs enriched from a single alert (each is up to 6 graph queries) — bounds the worst
 # case. <options> "max_iocs" / WHISPER_MAX_IOCS.
 DEFAULT_MAX_IOCS = 5
 DEFAULT_DEDUP_SCOPE = 'endpoint'  # 'endpoint' (key includes agent_id) | 'org' — mapping §7.2
-# Opt-in Tier-2 enrichments (#32). Each adds a query and/or has narrow, single-purpose
-# coverage, so all default OFF and are enabled individually via <options>.extra_enrichments.
-# tls_fingerprint: (ip)-[:EMITS_TLS_FINGERPRINT]->(:TLS_FINGERPRINT) — a Cobalt-Strike-default
-# JARM emitted only when present (a frozen, sparse catalog; absence is never rendered).
-KNOWN_EXTRA_ENRICHMENTS = frozenset({'tls_fingerprint'})
+# Opt-in Tier-2 enrichments (#32). Each costs queries or sends more to the API, so all default OFF
+# and are enabled individually via <options>.extra_enrichments.
+#   tls_fingerprint  the TLS fingerprint an IPv4 answers with, and its malware family (1 query)
+#   links            web links to and from a domain (5 queries)
+#   variants         registered look-alikes of a domain (1 query)
+#   url_lookup       assess the full URL in data.url, not only its host (1 query). Off by default
+#                    because a URL path can say more about a user than a host name does.
+KNOWN_EXTRA_ENRICHMENTS = frozenset({'tls_fingerprint', 'links', 'variants', 'url_lookup'})
+
+# Names under these can only be internal or unresolvable, so they tell the API about the network they
+# come from and can never have an answer. A name under a public suffix is not recognisable as internal:
+# that is what the option exclude_domains is for.
+INTERNAL_SUFFIXES = frozenset(
+    {
+        'local',
+        'localhost',
+        'localdomain',
+        'internal',
+        'intranet',
+        'private',
+        'lan',
+        'home',
+        'corp',
+        'arpa',
+        'test',
+        'example',
+        'invalid',
+        'onion',
+    }
+)
 
 # --- IOC extraction table (mapping §9, validated by issue #12 Q1 on 2026-07-06) ---------
 # One table, one row per path: (full dotted path from the alert root, hint, status).
@@ -151,12 +181,24 @@ FIELD_PATHS: 'tuple[tuple[str, str, str], ...]' = (
     # Web access logs: host component of ABSOLUTE URLs only — nginx/apache values are
     # path-only (Q1 live evidence); squid-style absolute URLs carry a host
     ('data.url', 'url_host', ACTIVE),
-    # Documented-but-inactive (mapping §9: hash/path triggers out of MVP scope) — TC-22
-    ('syscheck.sha256_after', 'hash', INACTIVE),
+    # File integrity, vulnerability and Suricata TLS alerts (#84). They reach this script only when
+    # an admin adds their rule group to the <integration> block.
+    ('syscheck.sha256_after', 'hash', ACTIVE),
+    ('data.vulnerability.cve', 'cve', ACTIVE),
+    ('data.tls.ja3.hash', 'ja3', ACTIVE),
+    # Documented-but-inactive: a file path is never sent anywhere (mapping §9) — TC-22
     ('syscheck.path', 'path', INACTIVE),
     # NOTE agent.ip is deliberately NOT a trigger (present on every agent alert; the
     # alert is not about the agent's own address). Resolved with #12 Q1.
 )
+
+# The opt-in `url_lookup` paths, read only when it is on (extract_urls).
+URL_PATHS = ('data.url',)
+MAX_URL_LENGTH = 2048
+
+_SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+_MD5_RE = re.compile(r'^[0-9a-f]{32}$')
+_CVE_RE = re.compile(r'^CVE-\d{4}-\d{4,}$')
 
 MAX_LIST_VALUES = 10  # bound list-valued fields (some JSON decoders aggregate repeats)
 ORIGINAL_LOG_MAX = 512  # source_ref.original_full_log truncation — mapping §4.2
@@ -171,6 +213,10 @@ class WhisperSocketError(WhisperError):
     log_class = 'socket'
 
 
+# What reading an answer raises when a field has a type or a nesting this version does not expect.
+_SHAPE_ERRORS = (ArithmeticError, AttributeError, LookupError, RecursionError, TypeError, ValueError)
+
+
 # --- logging (virustotal.py convention + the normative vocabulary) ----------------------
 debug_enabled = False
 
@@ -182,11 +228,20 @@ debug_enabled = False
 _INVOCATION_DEADLINE: 'float | None' = None
 
 
-def execute_query(api_url, api_key, cypher, params=None, timeout=DEFAULT_TIMEOUT, retries=DEFAULT_RETRIES):
-    """whisper_client.execute_query bound to this invocation's deadline (_INVOCATION_DEADLINE).
-    Keeps the 6-positional contract every call site (and every test double) already uses."""
+def execute_query(
+    api_url, api_key, cypher, params=None, timeout=DEFAULT_TIMEOUT, retries=DEFAULT_RETRIES, advisories=None
+):
+    """whisper_client.execute_query bound to this invocation's deadline (_INVOCATION_DEADLINE). It
+    writes nothing itself: whisper-logs calls it too, and must stay silent on stdout."""
     return _client_execute_query(
-        api_url, api_key, cypher, params, timeout, retries, deadline=_INVOCATION_DEADLINE
+        api_url,
+        api_key,
+        cypher,
+        params,
+        timeout,
+        retries,
+        deadline=_INVOCATION_DEADLINE,
+        advisories=advisories,
     )
 
 
@@ -227,13 +282,19 @@ def _disarm_hard_ceiling(previous) -> None:
 
 
 def log_always(msg: str) -> None:
-    """Unconditional log write (bad-argument errors are logged even with debug off)."""
-    print(msg)
+    """Unconditional log write (bad-argument errors are logged even with debug off). Always one line:
+    messages carry alert fields, and a line break in one would forge a record."""
+    msg = ''.join(c if c.isprintable() else ' ' for c in msg)
+    # never let logging kill the run
     try:
-        with open(LOG_FILE, 'a') as f:
+        print(msg)
+    except (OSError, UnicodeEncodeError):
+        pass
+    try:
+        with open(LOG_FILE, 'a', encoding='utf-8') as f:
             f.write(msg + '\n')
     except OSError:
-        pass  # never let logging kill the run
+        pass
 
 
 def debug(msg: str) -> None:
@@ -260,8 +321,33 @@ def log_api(url: str, ms: int) -> None:
 whisper_client.log_api = log_api
 
 
+MAX_ERROR_DETAIL = 300
+_URL_QUERY_RE = re.compile(r'(\b[a-z][a-z0-9+.-]*://[^\s?#"\'<>]*)[?#][^\s"\'<>]*', re.IGNORECASE)
+
+
+def _error_line(exc: WhisperError) -> str:
+    """Bounded, and without the query string of any URL in it: that part can hold a token."""
+    detail = _URL_QUERY_RE.sub(r'\1', str(exc)[:2000])
+    return f'whisper: error class={exc.log_class} detail={detail[:MAX_ERROR_DETAIL]}'
+
+
 def log_error(exc: WhisperError) -> None:
-    debug(f'whisper: error class={exc.log_class} detail={exc}')
+    """One line per failed lookup, written with debug off too: without it the only trace of a failure
+    is an exit status in ossec.log."""
+    if isinstance(exc, WhisperRateLimitError):
+        return  # already on record: log_rate_limit wrote it where it happened
+    log_always(_error_line(exc))
+
+
+_rate_limit_logged = False
+
+
+def log_rate_limit(exc: WhisperError) -> None:
+    """One line per run, written with debug off too."""
+    global _rate_limit_logged
+    if not _rate_limit_logged:
+        _rate_limit_logged = True
+        log_always(_error_line(exc))
 
 
 def log_emit(key: str, payload_bytes: int) -> None:
@@ -269,16 +355,30 @@ def log_emit(key: str, payload_bytes: int) -> None:
 
 
 # --- configuration resolution ------------------------------------------------------------
+class OptionsError(Exception):
+    """The <options> cannot be used. The run stops: they may name domains that must not be sent."""
+
+
 def load_options(path: str) -> dict:
-    """Read the <options> JSON tmp file (argv[5]); empty/missing/invalid → {}."""
+    """Read the <options> JSON tmp file (argv[5]); empty or missing → {}, anything unusable raises."""
     if not path:
         return {}
     try:
-        with open(path) as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        with open(path, encoding='utf-8') as f:
+            text = f.read().strip()
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as exc:
+        raise OptionsError('<options> cannot be read') from exc
+    if not text:
+        return {}
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise OptionsError('<options> is not valid JSON') from exc
+    if not isinstance(data, dict):
+        raise OptionsError('<options> is not a JSON object')
+    return data
 
 
 def resolve_dedup_ttl(options: dict, environ: dict) -> int:
@@ -316,7 +416,7 @@ def resolve_deadline(options: dict, environ: dict) -> int:
 
 def resolve_max_iocs(options: dict, environ: dict) -> int:
     """<options>.max_iocs → WHISPER_MAX_IOCS → default: the most IOCs enriched from one alert
-    (each is up to ~9 graph queries, so this bounds the worst case). Values below 1 fall through."""
+    (each is up to 6 graph queries, so this bounds the worst case). Values below 1 fall through."""
     for candidate in (options.get('max_iocs'), environ.get('WHISPER_MAX_IOCS')):
         if candidate is None or isinstance(candidate, bool):
             continue
@@ -344,29 +444,73 @@ def resolve_dedup_scope(options: dict, environ: dict) -> bool:
     return DEFAULT_DEDUP_SCOPE == 'endpoint'
 
 
-def resolve_extra_enrichments(options: dict, environ: dict) -> 'frozenset[str]':
-    """The opt-in Tier-2 enrichments to run, intersected with KNOWN_EXTRA_ENRICHMENTS (#32).
+def _resolve_names(options: dict, option: str, environ: dict, variable: str) -> 'list[str]':
+    """A list of names: <options> (JSON list, or comma string) → environment (comma-separated) → none.
 
-    <options>.extra_enrichments (JSON list, or comma string) → WHISPER_EXTRA_ENRICHMENTS
-    (comma-separated) → default none. Unknown names are ignored — a typo silently disables
-    the feature, never errors the run.
-
-    A PRESENT `extra_enrichments` key is authoritative regardless of shape: a valid list/string
-    is parsed, a malformed value (dict/int/bool) means "no extras" — it must NOT silently fall
-    through to the env var (that would let a config typo be overridden by a stale environment).
-    Only an ABSENT key falls through to the environment.
+    A PRESENT option key is authoritative regardless of shape: a valid list/string is parsed, a
+    malformed value (dict/int/bool) means "none" — it must NOT silently fall through to the env var
+    (that would let a config typo be overridden by a stale environment). Only an ABSENT key falls
+    through to the environment.
     """
-    if 'extra_enrichments' in options:
-        raw = options['extra_enrichments']
+    if option in options:
+        raw = options[option]
         if isinstance(raw, (list, tuple)):
             names = [str(x) for x in raw]
         elif isinstance(raw, str):
             names = raw.split(',')
         else:
-            names = []  # present but malformed → no extras (do not defer to env)
+            names = []  # present but malformed → none (do not defer to env)
     else:
-        names = environ.get('WHISPER_EXTRA_ENRICHMENTS', '').split(',')
-    return frozenset(n.strip() for n in names if n.strip()) & KNOWN_EXTRA_ENRICHMENTS
+        names = environ.get(variable, '').split(',')
+    return [n.strip() for n in names if n.strip()]
+
+
+def resolve_extra_enrichments(options: dict, environ: dict) -> 'frozenset[str]':
+    """The opt-in Tier-2 enrichments to run, intersected with KNOWN_EXTRA_ENRICHMENTS (#32).
+
+    <options>.extra_enrichments → WHISPER_EXTRA_ENRICHMENTS → default none (_resolve_names). Unknown
+    names are ignored — a typo silently disables the feature, never errors the run.
+    """
+    names = _resolve_names(options, 'extra_enrichments', environ, 'WHISPER_EXTRA_ENRICHMENTS')
+    return frozenset(names) & KNOWN_EXTRA_ENRICHMENTS
+
+
+def resolve_exclude_domains(options: dict, environ: dict) -> 'frozenset[str]':
+    """The admin's own domains, which are never sent; each one covers its subdomains too.
+
+    <options>.exclude_domains → WHISPER_EXCLUDE_DOMAINS → default none (_resolve_names). Accepts the
+    forms `corp.example.com`, `.corp.example.com` and `*.corp.example.com`, and compares a name with
+    accents in the encoded form (xn--...) that alerts carry. Anything else, such as a URL or a name with
+    a port, raises: it would match nothing, and the names it was meant to protect would be sent.
+    """
+    listed = options.get('exclude_domains', '')
+    if not isinstance(listed, str) and not (
+        isinstance(listed, list) and all(isinstance(name, str) for name in listed)
+    ):
+        raise OptionsError('exclude_domains in <options> is not a list of names')
+    excluded = set()
+    for name in _resolve_names(options, 'exclude_domains', environ, 'WHISPER_EXCLUDE_DOMAINS'):
+        labels = name.lower().removeprefix('*').strip('.').split('.')
+        name = '.'.join(map(_encode_label, labels))
+        if not name:
+            continue
+        if classify_domain(name) is None and not _LABEL_RE.match(name):
+            raise OptionsError(
+                'exclude_domains (or WHISPER_EXCLUDE_DOMAINS) holds an entry that is not a domain name'
+            )
+        excluded.add(name)
+    return frozenset(excluded)
+
+
+_LABEL_RE = re.compile(r'^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$')  # a zone of one label, such as `corp`
+
+
+def _encode_label(label: str) -> str:
+    """One label as DNS carries it. Not the 'idna' codec: it follows the rules of 2003, which turn the
+    German sharp s into "ss" and so name another domain."""
+    if label.isascii():
+        return label
+    return 'xn--' + unicodedata.normalize('NFC', label).encode('punycode').decode('ascii')
 
 
 def _argv_int(args: 'list[str]', idx: int, default: int) -> int:
@@ -383,8 +527,9 @@ def _argv_int(args: 'list[str]', idx: int, default: int) -> int:
 
 # --- alert handling ----------------------------------------------------------------------
 def load_alert(path: str) -> dict:
-    """Read the single-alert JSON tmp file integratord hands us (argv[1])."""
-    with open(path) as f:
+    """Read the single-alert JSON tmp file integratord hands us (argv[1]). A log line can hold any
+    byte, and one that is not UTF-8 must not cost the alert its enrichment."""
+    with open(path, encoding='utf-8', errors='replace') as f:
         return json.load(f)
 
 
@@ -399,8 +544,16 @@ def get_nested(obj: dict, dotted: str):
 
 
 def is_self_alert(alert: dict) -> bool:
-    """Feedback-loop guard #3: never process our own enrichment alerts (mapping §8)."""
-    return get_nested(alert, 'data.integration') == INTEGRATION_NAME
+    """Feedback-loop guard #3: never process our own enrichment alerts (mapping §8). Decided by the
+    group of the rule that fired: the event's own fields come from whoever wrote the log line."""
+    groups = get_nested(alert, 'rule.groups')
+    return isinstance(groups, list) and ENRICHMENT_GROUP in groups
+
+
+def _is_under(domain: str, names: 'frozenset[str]') -> bool:
+    """True when `domain` is one of `names` or a subdomain of one."""
+    labels = domain.split('.')
+    return any('.'.join(labels[i:]) in names for i in range(len(labels)))
 
 
 # _strip_port / parse_ip / classify_domain / extract_url_host imported from whisper_client.
@@ -408,11 +561,19 @@ def _classify(value: str, hint: str) -> 'tuple[str | None, str | None, str | Non
     """Classify one raw string value per its path hint.
 
     Returns a tagged tuple — plain data flow, no exceptions as control flow:
-      ('ok', ioc, ioc_type)        — a global IP or plausible domain
+      ('ok', ioc, ioc_type)        — a global IP, plausible domain, SHA-256, CVE id or JA3
       ('non-global', display, None) — an IP the public-IP guard rejects
+      ('internal-domain', name, None): a name that can only be internal (INTERNAL_SUFFIXES)
       (None, None, None)            — not an IOC of this hint's kind
     """
     v = value.strip()
+    if hint == 'hash':
+        return ('ok', v.lower(), 'hash') if _SHA256_RE.match(v.lower()) else (None, None, None)
+    if hint == 'cve':
+        return ('ok', v.upper(), 'cve') if _CVE_RE.match(v.upper()) else (None, None, None)
+    if hint == 'ja3':
+        # Prefixed, because a bare 32-digit value reads as an MD5 file hash.
+        return ('ok', f'ja3:{v.lower()}', 'ja3') if _MD5_RE.match(v.lower()) else (None, None, None)
     if hint == 'url_host':
         host = extract_url_host(v)
         if host is None:
@@ -420,12 +581,16 @@ def _classify(value: str, hint: str) -> 'tuple[str | None, str | None, str | Non
         v = host  # the host may itself be an IP or a domain — fall through
     ip = parse_ip(v)
     if ip is not None:
-        if not ip.is_global:
-            return ('non-global', v, None)
+        # ipaddress calls multicast, the old site-local range fec0::/10 and the old way to write an
+        # IPv4 address as IPv6 (::10.0.0.1, reserved) global.
+        if not ip.is_global or ip.is_multicast or ip.is_reserved or getattr(ip, 'is_site_local', False):
+            return ('non-global', str(ip), None)
         return ('ok', str(ip), 'ipv4' if ip.version == 4 else 'ipv6')
     if hint in ('domain', 'url_host'):
         domain = classify_domain(v)
         if domain is not None:
+            if _is_under(domain, INTERNAL_SUFFIXES):
+                return ('internal-domain', domain, None)
             return ('ok', domain, 'domain')
     return (None, None, None)
 
@@ -435,7 +600,9 @@ def extract_iocs(alert: dict) -> 'list[tuple[str, str, str]]':
 
     Emits the normative guard lines (acceptance §3):
       skip reason=non-global        — public-IP guard (TC-04/05)
-      skip reason=unsupported-type  — inactive hash/path rows (TC-22)
+      skip reason=internal-domain:    a name that can only be internal
+      skip reason=unsupported-type  — inactive path rows (TC-22)
+      skip reason=cve-solved        — the alert reports the vulnerability as fixed
       skip reason=no-ioc            — NO supported path had any value at all (TC-21);
                                       a path holding a non-IOC value is 'present' and
                                       therefore never a no-ioc case (it gets a debug line)
@@ -453,6 +620,7 @@ def extract_iocs(alert: dict) -> 'list[tuple[str, str, str]]':
         if status == INACTIVE:
             log_skip('unsupported-type', field=path)
             continue
+        solved = hint == 'cve' and str(get_nested(alert, 'data.vulnerability.status')).lower() == 'solved'
 
         values = value if isinstance(value, list) else [value]
         for raw in values[:MAX_LIST_VALUES]:
@@ -460,8 +628,10 @@ def extract_iocs(alert: dict) -> 'list[tuple[str, str, str]]':
                 debug(f'whisper: ignoring non-string value at {path}')
                 continue
             kind, ioc, ioc_type = _classify(raw, hint)
-            if kind == 'non-global':
-                log_skip('non-global', ioc=ioc)
+            if kind in ('non-global', 'internal-domain'):
+                log_skip(kind, ioc=ioc)
+            elif kind == 'ok' and solved:
+                log_skip('cve-solved', ioc=ioc)
             elif kind == 'ok':
                 if (ioc, ioc_type) not in seen:
                     seen.add((ioc, ioc_type))
@@ -472,6 +642,55 @@ def extract_iocs(alert: dict) -> 'list[tuple[str, str, str]]':
     if not any_present:
         log_skip('no-ioc')
     return candidates
+
+
+def clean_url(value: str) -> 'str | None':
+    """The part of an absolute http(s) URL that is safe to send: scheme, host, port and path. The user
+    name and password, path parameters (`;jsessionid=...`), the query string and the fragment are cut
+    off, because they carry tokens and personal data. None when it is not such a URL or its host is
+    not public."""
+    try:
+        parts = urlsplit(value.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ('http', 'https'):
+        return None
+    kind, host, host_type = _classify(value, 'url_host')
+    if kind != 'ok':
+        return None
+    netloc = f'[{host}]' if host_type == 'ipv6' else host
+    if port is not None:
+        netloc += f':{port}'
+    path = re.sub(r'(?:;|%3b)[^/]*', '', parts.path, flags=re.IGNORECASE)
+    url = f'{parts.scheme.lower()}://{netloc}{path or "/"}'
+    return url if len(url) <= MAX_URL_LENGTH else None
+
+
+def extract_urls(alert: dict) -> 'list[tuple[str, str, str]]':
+    """[(url, 'url', field_path)] for the opt-in `url_lookup`, cleaned before anything is sent."""
+    found: list[tuple[str, str, str]] = []
+    for path in URL_PATHS:
+        value = get_nested(alert, path)
+        for raw in (value if isinstance(value, list) else [value])[:MAX_LIST_VALUES]:
+            url = clean_url(raw) if isinstance(raw, str) else None
+            if url and all(url != seen for seen, _, _ in found):
+                found.append((url, 'url', path))
+    return found
+
+
+def drop_excluded(
+    candidates: 'list[tuple[str, str, str]]', excluded: 'frozenset[str]'
+) -> 'list[tuple[str, str, str]]':
+    """The candidates without the domains, and the URLs on hosts, that the admin listed."""
+    kept = []
+    for ioc, ioc_type, path in candidates:
+        host = ioc if ioc_type == 'domain' else extract_url_host(ioc)
+        if host and _is_under(host, excluded):
+            log_skip('excluded-domain', ioc=host)
+        else:
+            kept.append((ioc, ioc_type, path))
+    return kept
 
 
 def make_dedup_key(ioc_type: str, ioc: str, agent_id: str, include_agent: bool = True) -> str:
@@ -499,24 +718,38 @@ def build_source_ref(alert: dict, field_path: str) -> dict:
 
 # --- explain() — the authoritative threat verdict (mapping §5/§6) -------------------------
 # The procedure is multi-shape: the rich shape below on success, and a degraded shape
-# carrying error/retryAfter when the scoring backend is down. The REST layer yields a
-# scalar `coverage` string (e.g. `no-data`, `known-clean`) which lands in
-# coverage.data_coverage; coverage.granularity is derived from the IOC type and
-# shared_host stays unavailable at REST (None, stripped before send).
+# carrying error/retryAfter when the scoring backend is down. `coverage` is a scalar string
+# (`known-clean`, `malicious-evidenced`, `no-data`, ...) which lands in coverage.data_coverage;
+# coverage.granularity is derived from the IOC type and shared_host stays unavailable at REST
+# (None, stripped before send). `verdictScore` is the reconciled number: the older `score` is
+# deprecated upstream and reads 7.8 for github.com where the verdict score is 0.0 (#80).
 _EXPLAIN_FIELDS = (
-    'indicator, type, available, cached, found, score, level, '
-    'explanation, factors, sources, breakdown, advisory, coverage'
+    'indicator, type, available, found, verdictScore, level, sources, advisory, coverage, '
+    'category, family, label, kind'
 )
 _EXPLAIN_ERROR_FIELDS = 'indicator, type, available, error, retryAfter, advisory'
+
+
+def _query(cfg: dict, cypher: str, params: dict, advisories: 'list[dict] | None' = None) -> 'list[dict]':
+    """One graph query with this run's connection settings.
+
+    A used-up query limit is written to the log here, debug mode or not: every alert after it goes
+    out without enrichment, and an admin with debug off would otherwise never learn why (#81)."""
+    args = (cfg['api_url'], cfg['api_key'], cypher, params, cfg['timeout'], cfg['retries'])
+    try:
+        if advisories is None:
+            return execute_query(*args)
+        return execute_query(*args, advisories=advisories)
+    except WhisperRateLimitError as exc:
+        log_rate_limit(exc)
+        raise
 
 
 def call_explain(cfg: dict, ioc: str) -> dict:
     """One explain() row for the IOC; {'available': False, ...} when the backend is degraded."""
     rich = f'CALL explain($ioc) YIELD {_EXPLAIN_FIELDS} RETURN {_EXPLAIN_FIELDS} LIMIT 1'
     try:
-        rows = execute_query(
-            cfg['api_url'], cfg['api_key'], rich, {'ioc': ioc}, cfg['timeout'], cfg['retries']
-        )
+        rows = _query(cfg, rich, {'ioc': ioc})
     except WhisperQueryError as rich_err:
         # A query error on the rich shape is usually the degraded backend answering with the
         # error-shaped YIELD — retry that shape to harvest retryAfter. But a genuine 400 (bad
@@ -524,112 +757,50 @@ def call_explain(cfg: dict, ioc: str) -> dict:
         debug(f'whisper: explain rich-shape failed, trying degraded shape ({rich_err})')
         fallback = f'CALL explain($ioc) YIELD {_EXPLAIN_ERROR_FIELDS} RETURN {_EXPLAIN_ERROR_FIELDS} LIMIT 1'
         try:
-            rows = execute_query(
-                cfg['api_url'], cfg['api_key'], fallback, {'ioc': ioc}, cfg['timeout'], cfg['retries']
-            )
+            rows = _query(cfg, fallback, {'ioc': ioc})
         except WhisperQueryError:
             raise rich_err from None
     return rows[0] if rows else {'available': False, 'found': False}
 
 
-# --- feed polarity (issue #12 Q5) ---------------------------------------------------------
-# Static slug→category map generated from the live graph (FEED_SOURCE.id → CATEGORY.name,
-# 43 feeds, 2026-07-06). "Listed in N feeds" is never itself bad — polarity comes from the
-# category (mapping §6). The feed set evolves (per-variant slugs like hagezi-dns-pro-ip),
-# so unknown slugs fall through to prefix matching, then to None (neutral).
-FEED_CATEGORIES = {
-    'tranco-top1m': 'Popularity/Trust',
-    'cloudflare-radar-top1m': 'Popularity/Trust',
-    'abuse-ch-feodo-tracker': 'C2 Servers',
-    'abuse-ch-threatfox-iocs': 'C2 Servers',
-    'botvrij-ioc-dst-ip': 'C2 Servers',
-    'c2intelfeeds': 'C2 Servers',
-    'abuse-ch-urlhaus': 'Malware Distribution',
-    'abuse-ch-malwarebazaar': 'Malware Distribution',
-    'openphish': 'Phishing',
-    'blocklist-de-ssh': 'Brute Force',
-    'dataplane-sshpwauth': 'Brute Force',
-    'dataplane-sshclient': 'Brute Force',
-    'bruteforceblocker': 'Brute Force',
-    'cert-pl-domains': 'Malicious Domains',
-    'botvrij-ioc-domain': 'Malicious Domains',
-    'ofac-sdn-crypto-eth': 'OFAC SDN Sanctions',
-    'ofac-sdn-crypto-btc': 'OFAC SDN Sanctions',
-    'ofac-sdn-crypto-trx': 'OFAC SDN Sanctions',
-    'ofac-sdn-crypto-sol': 'OFAC SDN Sanctions',
-    'tor-exit-nodes': 'TOR Network',
-    'dan-tor-exit': 'TOR Network',
-    'firehol-anonymous': 'Proxies',
-    'spamhaus-drop': 'General Blacklists',
-    'spamhaus-edrop': 'General Blacklists',
-    'firehol-level1': 'General Blacklists',
-    'firehol-level2': 'General Blacklists',
-    'firehol-level3': 'General Blacklists',
-    'stamparm-ipsum': 'General Blacklists',
-    'greensnow': 'General Blacklists',
-    'blocklist-de-all': 'General Blacklists',
-    'cins-score': 'General Blacklists',
-    'binarydefense-banlist': 'General Blacklists',
-    'emerging-threats-compromised': 'General Blacklists',
-    'interserver-level1': 'General Blacklists',
-    'firehol-abusers-1d': 'General Blacklists',
-    'firehol-webclient': 'General Blacklists',
-    'dataplane-dnsrd': 'General Blacklists',
-    'abuse-ch-ssl-blacklist': 'General Blacklists',
-    'blocklist-de-mail': 'Spam',
-    'alienvault-reputation': 'Reputation',
-    'stevenblack-hosts': 'Ad/Tracking Blocklists',
-    'hagezi-dns-light': 'Ad/Tracking Blocklists',
-    'hagezi-dns-pro': 'Ad/Tracking Blocklists',
-}
-FEED_CATEGORY_PREFIXES = (
-    ('hagezi-', 'Ad/Tracking Blocklists'),
-    ('oisd-', 'Ad/Tracking Blocklists'),
-    ('stevenblack-', 'Ad/Tracking Blocklists'),
-    ('stopforumspam-', 'Spam'),
-    ('firehol-', 'General Blacklists'),
-    ('blocklist-de-', 'General Blacklists'),
-    ('ofac-sdn-', 'OFAC SDN Sanctions'),
-    ('phishtank', 'Phishing'),
-    ('tor-', 'TOR Network'),
-)
-TRUST_CATEGORIES = frozenset({'Popularity/Trust'})
+# --- feed polarity ------------------------------------------------------------------------
+# "Listed in N feeds" is never itself bad: polarity comes from the listing. Every explain()
+# source carries its own `category`, `isThreat`, `attributionOnly` and `liveness`, so nothing here
+# depends on a list of feed names (a frozen copy matched 47 of 426 live feeds by 2026-12, #80).
+# These are the graph's CATEGORY slugs that say "confirmed malicious"; tests/contract checks that
+# each one still exists.
 CONFIRMED_BAD_CATEGORIES = frozenset(
     {
-        'C2 Servers',
-        'Malware Distribution',
-        'Phishing',
-        'Brute Force',
-        'Attack Sources',
-        'Exfiltration Destinations',
-        'Malicious Domains',
-        'Malicious Infrastructure',
-        'State Actor & Sanctions',
-        'OFAC SDN Sanctions',
-    }
-)
-# Real-but-not-confirmed-malicious threat signals → suspicious (never known_good, never
-# known_bad on their own). Ad/Tracking Blocklists are DNS-filter noise and Reputation is
-# a weak aggregate; both are treated as neutral (not enough for suspicious by themselves).
-SUSPICIOUS_CATEGORIES = CONFIRMED_BAD_CATEGORIES | frozenset(
-    {
-        'General Blacklists',
-        'Spam',
-        'TOR Network',
-        'Proxies',
-        'Anonymization Infrastructure',
-        'VPNs',
+        'c2',
+        'malware-distribution',
+        'phishing',
+        'bruteforce',
+        'attacks',
+        'exfiltration',
+        'malicious-domains',
+        'infrastructure',
+        'state-actor',
+        'ofac-sanctions',
+        'sanctions-lists',
+        'scam',
+        'crypto-scam',
+        'consumer-scam',
     }
 )
 
 
-def feed_category(slug: str) -> 'str | None':
-    if slug in FEED_CATEGORIES:
-        return FEED_CATEGORIES[slug]
-    for prefix, category in FEED_CATEGORY_PREFIXES:
-        if slug.startswith(prefix):
-            return category
-    return None
+def _is_threat_listing(source: dict) -> bool:
+    """A listing that accuses this indicator itself. An attribution-only listing (a shared resolver
+    named in a malware report, say) is context, not an accusation."""
+    return source.get('isThreat') is True and source.get('attributionOnly') is not True
+
+
+def _source_name(source: dict) -> str:
+    return str(source.get('feedId') or source.get('source') or '')
+
+
+def _source_categories(sources: 'list[dict]') -> 'set[str]':
+    return {s['category'] for s in sources if isinstance(s.get('category'), str) and s['category']}
 
 
 # --- node threat flags ---------------------------------------------------------------------
@@ -709,10 +880,22 @@ TAG_BY_FLAG = {
     'isAnonymizer': 'anonymizer',
 }
 _NODE_LABELS = {'ipv4': 'IPV4', 'ipv6': 'IPV6', 'domain': 'HOSTNAME'}
+# City and country are one hop from the address, so they ride the flags query: one call, and within
+# the two-hop limit of a caller without a key. City nodes are NAMED by id (`geoname:5375480`); the
+# readable name is displayName (#82). IPv6 has no HAS_COUNTRY edge: its country comes from the ASN.
+_GEO_MATCH = {
+    'ipv4': ' OPTIONAL MATCH (n)-[:LOCATED_IN]->(city:CITY) OPTIONAL MATCH (n)-[:HAS_COUNTRY]->(c:COUNTRY)',
+    'ipv6': ' OPTIONAL MATCH (n)-[:LOCATED_IN]->(city:CITY)',
+}
+_GEO_RETURN = {
+    'ipv4': ', city.displayName AS city, c.name AS country',
+    'ipv6': ', city.displayName AS city',
+}
 
 
 def fetch_flags(cfg: dict, ioc: str, ioc_type: str) -> 'dict | None':
-    """The node's is* boolean threat flags, or None when the node is ABSENT.
+    """The node's is* boolean threat flags (plus city/country for an IP), or None when the node is
+    ABSENT.
 
     This is also the authoritative `known` signal: `explain().found` is unreliable for
     domains (it returns true for any well-formed name even with no node — verified
@@ -720,13 +903,11 @@ def fetch_flags(cfg: dict, ioc: str, ioc_type: str) -> 'dict | None':
     """
     label = _NODE_LABELS[ioc_type]
     projection = ', '.join(f'n.{f} AS {f}' for f in THREAT_FLAGS)
-    rows = execute_query(
-        cfg['api_url'],
-        cfg['api_key'],
-        f'MATCH (n:{label} {{name: $v}}) RETURN {projection} LIMIT 1',
+    geo_match, geo_return = _GEO_MATCH.get(ioc_type, ''), _GEO_RETURN.get(ioc_type, '')
+    rows = _query(
+        cfg,
+        f'MATCH (n:{label} {{name: $v}}){geo_match} RETURN {projection}{geo_return} LIMIT 1',
         {'v': ioc},
-        cfg['timeout'],
-        cfg['retries'],
     )
     return rows[0] if rows else None
 
@@ -744,135 +925,147 @@ def _engine_coverage(raw: object, notes: 'list[str]') -> 'str | None':
     return None
 
 
-# --- verdict derivation (mapping §6 — ordered gates, first match wins) ---------------------
-def derive_verdict(explain_row: dict, flags: dict, known: bool = True) -> str:
-    """Evidence-derived verdict. The Whisper score is evidence, never the answer:
-    verdict comes from the level enum + feed *category* polarity + node flags —
-    never from the raw score and never from the explanation string (they can disagree).
+def _norm(value: object) -> str:
+    return value.strip().lower() if isinstance(value, str) else ''
 
-    `known` = the IOC has a real graph node (from fetch_flags, NOT explain().found, which
-    is unreliable for domains). A row the engine did not assess (level UNKNOWN, or coverage
-    `no-data`) never reaches known_good: no data is not benign, even with a trust signal.
-    It falls through to known_bad (hard-bad flag), suspicious (threat evidence) or unknown.
-    The shared_host coverage gate is still NOT enforced (REST has no such signal): a
-    multi-tenant apex listed only in trust feeds is the one residual case (mapping §6/§11).
+
+# --- verdict derivation (mapping §6 — ordered gates, first match wins) ---------------------
+_SEVERE = frozenset({'high', 'critical'})
+_SCORED = frozenset({'low', 'medium', 'high', 'critical'})
+
+
+def derive_verdict(explain_row: dict, flags: dict, known: bool = True) -> str:
+    """The verdict for an IP or a domain. The graph's own assessment (`coverage`) is read first; the
+    level, the listings and the node flags decide how bad an accused indicator is. Never the raw
+    score and never the explanation string.
+
+    `known` = the IOC has a real graph node (from fetch_flags, NOT explain().found, which is
+    unreliable for domains). Only `known-clean` reaches known_good: a value this code does not know,
+    or none at all, is not a clean bill of health.
     """
-    level = explain_row.get('level') or 'NONE'
-    sources = explain_row.get('sources') or []
-    categories = [feed_category(str(s.get('feedId', ''))) for s in sources]
-    has_confirmed_bad = any(c in CONFIRMED_BAD_CATEGORIES for c in categories)
-    has_suspicious_cat = any(c in SUSPICIOUS_CATEGORIES for c in categories)
-    has_bad_flags = any(flags.get(f) for f in BAD_FLAGS)
-    has_hard_bad_flag = any(flags.get(f) for f in HARD_BAD_FLAGS)
-    has_threat_evidence = has_confirmed_bad or has_suspicious_cat or has_bad_flags
+    level = _norm(explain_row.get('level')) or 'none'
+    coverage = _norm(explain_row.get('coverage'))
+    listings = [s for s in explain_row.get('sources') or [] if _is_threat_listing(s)]
 
     # Gate 1 — unknown: no data ≠ benign. `known` is node existence, not explain().found.
     if not explain_row.get('available', False) or not known:
         return 'unknown'
 
-    # Gate 2 — known_good: a positive trust signal AND no threat evidence to override it.
-    trust_only = bool(sources) and all(c in TRUST_CATEGORIES for c in categories)
-    has_trust_signal = (
-        explain_row.get('advisory') == 'allowlist-vouched' or flags.get('isWhitelist') or trust_only
-    )
-    coverage = explain_row.get('coverage')
-    coverage = coverage.strip().lower() if isinstance(coverage, str) else ''
-    no_assessment = str(level).upper() == 'UNKNOWN' or coverage == 'no-data'
-    if (
-        has_trust_signal
-        and not has_threat_evidence
-        and not no_assessment
-        and level not in ('HIGH', 'CRITICAL')
-    ):
+    # Gate 2 — known_good: the graph weighed the evidence and cleared the indicator. A popular host
+    # with malicious pages on it (advisory `url-scoped-listing`) lands here: its listings stay in
+    # threat_feed as evidence, but they are about those URLs and not about the host.
+    if coverage == 'known-clean' and level not in _SEVERE:
         return 'known_good'
 
     # Gate 3 — known_bad: a confirmed-malicious node flag on its own (#30 — the node IS bad
-    # infrastructure: C2/malware/phishing/botnet/exfil/OFAC-sanctioned/state-actor), OR the
-    # classic severity+confirmed-bad-category combination.
-    if has_hard_bad_flag or (level in ('HIGH', 'CRITICAL') and has_confirmed_bad):
+    # infrastructure: C2/malware/phishing/botnet/exfil/OFAC-sanctioned/state-actor), OR a severe
+    # level backed by a confirmed-bad listing.
+    if any(flags.get(f) for f in HARD_BAD_FLAGS):
+        return 'known_bad'
+    if level in _SEVERE and _source_categories(listings) & CONFIRMED_BAD_CATEGORIES:
         return 'known_bad'
 
-    # Gate 4 — suspicious: a real score band, or any threat evidence short of confirmed-bad.
-    if level in ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL') or has_threat_evidence:
+    # Gate 4 — suspicious: the graph holds evidence against it, scored it, or a live feed or a
+    # weaker flag accuses it. A listing that has stopped leaves its flags behind, so flags alone
+    # do not count then.
+    if coverage in ('malicious-evidenced', 'ambiguous') or level in _SCORED:
+        return 'suspicious'
+    if any(_norm(s.get('liveness')) != 'dead' for s in listings):
+        return 'suspicious'
+    if coverage != 'listing-stopped' and any(flags.get(f) for f in BAD_FLAGS):
         return 'suspicious'
 
-    # Found, but only trust/neutral/no evidence and no score band → unknown, not known_good.
+    # Not assessed (no-data / unassessed / listing-stopped), or only neutral evidence.
     return 'unknown'
 
 
 # --- threat_feed / tags fragments -----------------------------------------------------------
 def build_threat_feed(sources: 'list[dict]', flags: dict) -> dict:
-    feeds = [str(s.get('feedId', '')) for s in sources]
-    categories = sorted({c for c in (feed_category(f) for f in feeds) if c})
-    true_flags = [f for f in THREAT_FLAGS if flags.get(f)]
+    feeds = [_source_name(s) for s in sources]
     # ISO-8601 strings compare lexicographically — min/max are chronological.
-    firsts = [s['firstSeen'] for s in sources if s.get('firstSeen')]
-    lasts = [s['lastSeen'] for s in sources if s.get('lastSeen')]
+    firsts = [s['firstSeen'] for s in sources if isinstance(s.get('firstSeen'), str) and s['firstSeen']]
+    lasts = [s['lastSeen'] for s in sources if isinstance(s.get('lastSeen'), str) and s['lastSeen']]
     return {
         'feeds': feeds,
-        'categories': categories,
-        'flags': true_flags,
+        'categories': sorted(_source_categories(sources)),
+        'flags': [f for f in THREAT_FLAGS if flags.get(f)],
         'sources_count': len(feeds),
         'first_seen': min(firsts) if firsts else None,
         'last_seen': max(lasts) if lasts else None,
     }
 
 
-def build_tags(flags: dict, categories: 'list[str]') -> 'list[str]':
+_TAG_BY_CATEGORY = {
+    'phishing': 'phishing',
+    'c2': 'c2',
+    'malware-distribution': 'malware',
+    'bruteforce': 'bruteforce',
+    'tor': 'tor',
+    'proxies': 'proxy',
+    'vpns': 'vpn',
+    'spam': 'spam',
+    'ofac-sanctions': 'ofac-sanctioned',
+}
+
+
+def build_tags(flags: dict, sources: 'list[dict]', verdict: str) -> 'list[str]':
+    """Tags from the node flags, plus the listing categories when the indicator itself is accused.
+    github.com is listed for pages it hosts: tagging the host `c2` would contradict known_good."""
     tags = {TAG_BY_FLAG[f] for f in TAG_BY_FLAG if flags.get(f)}
-    category_tags = {
-        'Phishing': 'phishing',
-        'C2 Servers': 'c2',
-        'Malware Distribution': 'malware',
-        'Brute Force': 'bruteforce',
-        'TOR Network': 'tor',
-        'Proxies': 'proxy',
-        'VPNs': 'vpn',
-        'Spam': 'spam',
-        'OFAC SDN Sanctions': 'ofac-sanctioned',
-    }
-    tags.update(category_tags[c] for c in categories if c in category_tags)
+    if verdict in ACCUSED_VERDICTS:
+        accused_of = _source_categories([s for s in sources if _is_threat_listing(s)])
+        tags.update(_TAG_BY_CATEGORY[c] for c in accused_of if c in _TAG_BY_CATEGORY)
     return sorted(tags)
+
+
+# --- threat actors & ATT&CK techniques (mapping §5.4) ---------------------------------------
+ACCUSED_VERDICTS = frozenset({'suspicious', 'known_bad'})
+ACTORS_CAP = 10
+TECHNIQUES_CAP = 25
+_Q_THREAT_CONTEXT = 'CALL whisper.context($v) YIELD actors, techniques RETURN actors, techniques LIMIT 1'
+
+
+def build_threat_context(cfg: dict, ioc: str, trunc: 'list[str]') -> 'dict | None':
+    """Named actors and their ATT&CK techniques, or None when the graph attributes nothing.
+
+    None does NOT mean "no actor": attribution is sparse. Names and ids go out as parallel flat
+    lists because a Wazuh rule can match a list of strings but not a list of objects.
+    """
+    rows = _query(cfg, _Q_THREAT_CONTEXT, {'v': ioc})
+    row = rows[0] if rows else {}
+    out: dict = {}
+    for source, names_key, ids_key, cap in (
+        ('actors', 'actors', 'actor_ids', ACTORS_CAP),
+        ('techniques', 'techniques', 'technique_ids', TECHNIQUES_CAP),
+    ):
+        entries = [e for e in row.get(source) or [] if isinstance(e, dict) and e.get('id')]
+        if len(entries) > cap:
+            trunc.append(f'threat_context.{names_key}')
+        if entries:
+            out[names_key] = [str(e.get('name') or e['id']) for e in entries[:cap]]
+            out[ids_key] = [str(e['id']) for e in entries[:cap]]
+    return out or None
 
 
 # --- IP enrichment (mapping §5.1/§5.3) -------------------------------------------------------
 _ASN_NUM_RE = re.compile(r'^AS(\d+)$')
-# No direct IP→ASN edge: BELONGS_TO→PREFIX←ROUTES−ASN; human name via HAS_NAME (nullable —
-# verified: AS60729 has no ASN_NAME). IPv6 has no HAS_COUNTRY edge — country via ASN/CITY.
-# Registered-PREFIX threat props (#29) ride the SAME traversal — no extra round-trip. Verified
-# live 2026-07-11: the PREFIX carries its own threatLevel/isThreat (185.220.101.0/24 → CRITICAL)
-# independent of the ASN aggregate (AS60729 → NONE), so the granular /prefix/ signal is the
-# actionable one. The ASN-level aggregate was evaluated and deliberately NOT emitted: only 2 of
-# 116k ASNs carry a non-NONE level, while hasThreateningPrefixes/score>0 fire for benign
-# hyperscalers (Google's AS15169 → score 1, has_threatening true) — too noisy to be useful, and
-# asn.reputation already scores the ASN.
-_IP_THREAT_RETURN = (
+# IP → announced prefix ← ASN is two hops: the most a caller without a key may walk. The previous
+# query walked four and was refused with `query-depth-exceeded`, so every keyless alert lost its
+# network, prefix and location (#73). The prefix is the one announced in BGP, with its own threat
+# props (#29): a listed /24 under a clean ASN is the signal worth showing. The ASN node carries its
+# name, organisation, country and reputation, so no further lookup is needed.
+_Q_IP_NETWORK = (
+    'MATCH (ip:{label} {{name: $v}})-[:ANNOUNCED_BY]->(p:ANNOUNCED_PREFIX)<-[:ROUTES]-(a:ASN) '
+    'RETURN p.name AS prefix, a.name AS asn, coalesce(a.autNumAsName, a.caidaAsName) AS asn_name, '
+    'a.orgName AS asn_org, a.caidaOrgCountry AS asn_country, '
+    'a.reputationScore AS asn_reputation_score, a.reputationCategory AS asn_reputation_category, '
     'p.threatLevel AS prefix_threat_level, p.threatScore AS prefix_threat_score, '
-    'p.isThreat AS prefix_is_threat, p.threatNeighborCount AS prefix_threat_neighbors'
-)
-_Q_IP_CONTEXT_V4 = (
-    'MATCH (ip:IPV4 {name: $v}) '
-    'OPTIONAL MATCH (ip)-[:BELONGS_TO]->(p:PREFIX)<-[:ROUTES]-(a:ASN) '
-    'OPTIONAL MATCH (a)-[:HAS_NAME]->(an:ASN_NAME) '
-    'OPTIONAL MATCH (a)-[:HAS_COUNTRY]->(ac:COUNTRY) '
-    'OPTIONAL MATCH (ip)-[:HAS_COUNTRY]->(c:COUNTRY) '
-    'OPTIONAL MATCH (ip)-[:LOCATED_IN]->(city:CITY) '
-    'RETURN p.name AS prefix, a.name AS asn, an.name AS asn_name, '
-    'ac.name AS asn_country, c.name AS country, city.name AS city, ' + _IP_THREAT_RETURN + ' LIMIT 1'
-)
-_Q_IP_CONTEXT_V6 = (
-    'MATCH (ip:IPV6 {name: $v}) '
-    'OPTIONAL MATCH (ip)-[:BELONGS_TO]->(p:PREFIX)<-[:ROUTES]-(a:ASN) '
-    'OPTIONAL MATCH (a)-[:HAS_NAME]->(an:ASN_NAME) '
-    'OPTIONAL MATCH (a)-[:HAS_COUNTRY]->(ac:COUNTRY) '
-    'OPTIONAL MATCH (ip)-[:LOCATED_IN]->(city:CITY) '
-    'RETURN p.name AS prefix, a.name AS asn, an.name AS asn_name, '
-    'ac.name AS asn_country, city.name AS city, ' + _IP_THREAT_RETURN + ' LIMIT 1'
+    'p.isThreat AS prefix_is_threat, p.threatNeighborCount AS prefix_threat_neighbors LIMIT 1'
 )
 
 
 # Threat levels that carry no actionable signal — used to keep benign infra out of the
-# envelope (a clean IP must not sprout an empty asn.threat / prefix_threat block).
+# envelope (a clean IP must not sprout an empty prefix_threat block).
 _QUIET_LEVELS = frozenset({None, 'NONE', 'INFO', 'UNKNOWN'})
 
 
@@ -884,12 +1077,16 @@ def _num(value: 'object') -> 'int | float | None':
     return value if isinstance(value, (int, float)) else None
 
 
+def _rounded(value: 'object') -> 'int | float | None':
+    """_num with the float noise of a computed score removed (49.99999999999999 → 50.0)."""
+    number = _num(value)
+    return round(number, 2) if isinstance(number, float) else number
+
+
 def _prefix_threat(ctx: dict) -> 'dict | None':
-    """Registered-prefix threat props (#29) — the granular signal: a threat-listed /24 whose
-    ASN aggregate reads clean (verified 185.220.101.0/24 → CRITICAL under AS60729 → NONE).
-    Same gate as the ASN: a benign prefix stays out of the envelope."""
+    """Announced-prefix threat props (#29). A benign prefix stays out of the envelope."""
     level = ctx.get('prefix_threat_level')
-    score = _num(ctx.get('prefix_threat_score'))
+    score = _rounded(ctx.get('prefix_threat_score'))
     is_threat = ctx.get('prefix_is_threat') is True
     if not (is_threat or (score is not None and score > 0) or level not in _QUIET_LEVELS):
         return None
@@ -906,97 +1103,66 @@ def _prefix_threat(ctx: dict) -> 'dict | None':
     return out or None
 
 
-# Opt-in Tier-2 (#32): TLS-fingerprint clustering. Verified live 2026-07-12 that 100% of
-# EMITS_TLS_FINGERPRINT edges resolve to jarm/cobalt-strike-default, and ~97% of emitters read
-# clean in the threat feeds — so this catches C2 the feed layer misses. The two hops MUST be
-# split by `WITH t`: a single (ip)-[..]->(t)<-[..]-(co) pattern silently returns 0 rows. Emitted
-# only when the edge exists (the catalog is a frozen, sparse snapshot — never render absence).
+# Opt-in Tier-2 (#32): the TLS fingerprints a server was seen answering with (JA3S/JA4S). `family` is
+# the malware family observed behind the same value, or `unknown`. The two hops MUST be split by
+# `WITH t`: a single (ip)-[..]->(t)<-[..]-(co) pattern silently returns 0 rows. Emitted only when
+# the edge exists: coverage is sparse, so absence is never rendered.
 _Q_TLS_FINGERPRINT = (
     'MATCH (ip:IPV4 {name: $v})-[:EMITS_TLS_FINGERPRINT]->(t:TLS_FINGERPRINT) '
     'WITH t '
     'MATCH (t)<-[:EMITS_TLS_FINGERPRINT]-(co:IPV4) '
-    'RETURN t.name AS fingerprint, t.kind AS kind, t.family AS family, '
+    'RETURN t.name AS fingerprint, t.kind AS kind, t.family AS family, t.category AS category, '
     'count(DISTINCT co) AS cluster_size ORDER BY cluster_size DESC'
 )
+UNKNOWN_FAMILY = 'unknown'
 
 
 def build_tls_fragment(cfg: dict, ioc: str) -> 'dict | None':
-    """TLS-fingerprint cluster for an IPv4, or None when the IP emits no fingerprint (#32).
+    """The TLS fingerprint an IPv4 answers with, or None when the graph has none (#32).
 
-    `cluster_size` = how many IPs share this fingerprint — NOT a count of known-bad hosts
-    (co-emitters carry no independent feed signal; they are fellow-suspected CS servers by the
-    same JARM). `family` (e.g. cobalt-strike-default) is the actionable label a rule keys on.
+    `cluster_size` = how many IPs share the fingerprint, NOT a count of known-bad hosts: unrelated
+    servers can share a TLS setup, so a family is a lead and not proof (rule 100506 is level 7).
+    A fingerprint with a named family is shown before a larger cluster of an unknown one.
     """
-    rows = execute_query(
-        cfg['api_url'], cfg['api_key'], _Q_TLS_FINGERPRINT, {'v': ioc}, cfg['timeout'], cfg['retries']
-    )
+    rows = _query(cfg, _Q_TLS_FINGERPRINT, {'v': ioc})
     if not rows:
         return None
-    top = rows[0]
-    tls: dict = {}
-    if top.get('fingerprint'):
-        tls['fingerprint'] = top['fingerprint']
-    if top.get('kind'):
-        tls['kind'] = top['kind']
-    if top.get('family'):
-        tls['family'] = top['family']
+    top = next((r for r in rows if _norm(r.get('family')) not in ('', UNKNOWN_FAMILY)), rows[0])
+    tls = {k: top[k] for k in ('fingerprint', 'kind', 'family', 'category') if top.get(k)}
     if isinstance(top.get('cluster_size'), int):
         tls['cluster_size'] = top['cluster_size']
-    if len(rows) > 1:  # IP emits multiple fingerprints — surface the top, note the rest
+    if len(rows) > 1:  # IP emits multiple fingerprints — surface one, note the rest
         tls['count'] = len(rows)
     return tls or None
 
 
-def build_ip_fragments(cfg: dict, ioc: str, ioc_type: str, flags: dict, notes: 'list[str]') -> dict:
-    cypher = _Q_IP_CONTEXT_V4 if ioc_type == 'ipv4' else _Q_IP_CONTEXT_V6
-    rows = execute_query(cfg['api_url'], cfg['api_key'], cypher, {'v': ioc}, cfg['timeout'], cfg['retries'])
+def build_ip_fragments(cfg: dict, ioc: str, ioc_type: str, node: dict) -> dict:
+    """asn / prefix / prefix_threat / geo for an IP. `node` is the fetch_flags row (city, country)."""
+    rows = _query(cfg, _Q_IP_NETWORK.format(label=_NODE_LABELS[ioc_type]), {'v': ioc})
     ctx = rows[0] if rows else {}
-
-    asn_obj: 'dict | None' = None
-    asn_raw = ctx.get('asn')
-    if isinstance(asn_raw, str):
-        match = _ASN_NUM_RE.match(asn_raw)
-        if match:
-            asn_obj = {'number': int(match.group(1)), 'name': ctx.get('asn_name')}
-            country = ctx.get('asn_country')
-            if country:
-                asn_obj['country'] = country
-            # ASN reputation: breakdown from explain(asn) — the top-level score reflects
-            # only direct feed listing (often 0); the actionable signal is the breakdown.
-            # Auth errors must still terminate the run (never swallowed into a note).
-            try:
-                rep = call_explain(cfg, asn_raw)
-                if rep.get('breakdown'):
-                    asn_obj['reputation'] = rep['breakdown']
-            except (WhisperTransportError, WhisperQueryError):
-                notes.append('asn reputation lookup failed')
-
-    geo = {}
-    country = ctx.get('country') or ctx.get('asn_country')
-    if country:
-        geo['country'] = country
-    if ctx.get('city'):
-        geo['city'] = ctx['city']
-
     fragments: dict = {}
-    if asn_obj:
-        fragments['asn'] = asn_obj
+
+    match = _ASN_NUM_RE.match(str(ctx.get('asn') or ''))
+    if match:
+        reputation = {
+            'score': _rounded(ctx.get('asn_reputation_score')),
+            'category': ctx.get('asn_reputation_category'),
+        }
+        fragments['asn'] = {
+            'number': int(match.group(1)),
+            'name': ctx.get('asn_name'),
+            'org': ctx.get('asn_org'),
+            'country': ctx.get('asn_country'),
+            'reputation': reputation if any(v is not None for v in reputation.values()) else None,
+        }
     if ctx.get('prefix'):
         fragments['prefix'] = ctx['prefix']
     prefix_threat = _prefix_threat(ctx)
     if prefix_threat:
         fragments['prefix_threat'] = prefix_threat
-    if geo:
+    geo = {'country': node.get('country') or ctx.get('asn_country'), 'city': node.get('city')}
+    if any(geo.values()):
         fragments['geo'] = geo
-    # Opt-in TLS fingerprint (#32) — own try so a failure never drops asn/prefix/geo above.
-    # IPv4 only (all EMITS_TLS_FINGERPRINT edges are on IPV4). Auth errors still propagate.
-    if ioc_type == 'ipv4' and 'tls_fingerprint' in cfg.get('extra', frozenset()):
-        try:
-            tls = build_tls_fragment(cfg, ioc)
-            if tls:
-                fragments['tls'] = tls
-        except (WhisperTransportError, WhisperQueryError):
-            notes.append('tls fingerprint lookup failed')
     # related.neighbors[] (reverse RESOLVES_TO / co-hosting) is deferred graph-wide — a plain
     # reverse traversal is rejected as an unanchored 2.6B-node scan (mapping §11 Q4). It is a
     # known non-goal, not per-alert unmapped data, so it is NOT noted here (keeps
@@ -1004,45 +1170,152 @@ def build_ip_fragments(cfg: dict, ioc: str, ioc_type: str, flags: dict, notes: '
     return fragments
 
 
-# --- domain enrichment (mapping §5.2 — one anchored DIRECTIONAL query per category) ----------
+# --- domain enrichment (mapping §5.2 — one typed query per direction) ------------------------
 LIST_CAP = 25
 WHOIS_CAP = 10
 ORG_CAP = 5
 # The engine clamps LIMIT to 500 (live CLAMP_LIMIT rewrite, verified 2026-07-06), so a
 # bounded count maxes at 500; a total == 500 means "≥500, capped" (mapping §8 truncation).
 LINKS_COUNT_CAP = 500
-# Templates carry a {cap} placeholder so the reader queries cap+1 and can detect truncation
-# (an integer constant — safe to inline). NS/MX point neighbour→seed: own records via `<-`.
-_Q_DNS = {
-    'a': 'MATCH (d:HOSTNAME {{name: $v}})-[:RESOLVES_TO]->(m:IPV4) WITH m LIMIT {cap} RETURN m.name AS name',
-    'aaaa': 'MATCH (d:HOSTNAME {{name: $v}})-[:RESOLVES_TO]->(m:IPV6) WITH m LIMIT {cap} RETURN m.name AS name',
-    'cname': 'MATCH (d:HOSTNAME {{name: $v}})-[:ALIAS_OF]->(m:HOSTNAME) WITH m LIMIT {cap} RETURN m.name AS name',
-    'ns': 'MATCH (d:HOSTNAME {{name: $v}})<-[:NAMESERVER_FOR]-(m:HOSTNAME) WITH m LIMIT {cap} RETURN m.name AS name',
-    'mx': 'MATCH (d:HOSTNAME {{name: $v}})<-[:MAIL_FOR]-(m:HOSTNAME) WITH m LIMIT {cap} RETURN m.name AS name',
+# One query for everything the domain points at and one for its own NS/MX, which point
+# neighbour→seed (hence `<-`). `PER TYPE(r)` caps each record type on its own, so 200 SPF entries
+# cannot push out the A records; cap+1 rows of a type means there were more.
+_RECORD_TYPES = (
+    'RESOLVES_TO|ALIAS_OF|HAS_REGISTRAR|PREV_REGISTRAR|'
+    'SPF_INCLUDE|SPF_A|SPF_MX|SPF_IP|SPF_EXISTS|SPF_REDIRECT'
+)
+# Contact data depends on the caller's plan, and the engine answers a query that names one of these
+# WITHOUT the right to it with no rows at all: they may only be added for an entitled key.
+_CONTACT_TYPES = 'REGISTERED_BY|HAS_EMAIL|HAS_PHONE'
+_Q_DOMAIN_OUT = (
+    'MATCH (d:HOSTNAME {{name: $v}})-[r:{types}]->(m) '
+    'RETURN type(r) AS rel, labels(m)[0] AS label, m.name AS name, m.registrarName AS registrar '
+    'LIMIT {cap} PER TYPE(r)'
+)
+_Q_DOMAIN_IN = (
+    'MATCH (d:HOSTNAME {{name: $v}})<-[r:NAMESERVER_FOR|MAIL_FOR]-(m:HOSTNAME) '
+    'RETURN type(r) AS rel, m.name AS name LIMIT {cap} PER TYPE(r)'
+)
+_Q_WHOIS_HISTORY = (
+    'CALL whisper.history.whois($v) YIELD queryTime, createDate, registrar '
+    'RETURN queryTime, createDate, registrar ORDER BY queryTime DESC LIMIT 1'
+)
+_WITHHELD_ADVISORIES = frozenset({'contact-data-withheld', 'contact-data-not-entitled'})
+_REGISTRAR_ID_RE = re.compile(r'^iana:\d+$')
+_SPF_KEYS = {
+    'include': 'SPF_INCLUDE',
+    'a': 'SPF_A',
+    'mx': 'SPF_MX',
+    'ip': 'SPF_IP',
+    'exists': 'SPF_EXISTS',
 }
-# Query registrar BEFORE previous-registrar; first-writer-wins when the same node
-# appears under both edges (opencti #61 ordering discipline).
-_Q_WHOIS_REGISTRARS = (
-    'MATCH (d:HOSTNAME {name: $v}) '
-    'OPTIONAL MATCH (d)-[:HAS_REGISTRAR]->(r:REGISTRAR) '
-    'OPTIONAL MATCH (d)-[:PREV_REGISTRAR]->(pr:REGISTRAR) '
-    'RETURN r.name AS registrar, pr.name AS previous LIMIT 1'
-)
-_Q_WHOIS_ORG = 'MATCH (d:HOSTNAME {{name: $v}})-[:REGISTERED_BY]->(o:ORGANIZATION) WITH o LIMIT {cap} RETURN o.name AS name'
-_Q_WHOIS_EMAIL = (
-    'MATCH (d:HOSTNAME {{name: $v}})-[:HAS_EMAIL]->(m:EMAIL) WITH m LIMIT {cap} RETURN m.name AS name'
-)
-_Q_WHOIS_PHONE = (
-    'MATCH (d:HOSTNAME {{name: $v}})-[:HAS_PHONE]->(m:PHONE) WITH m LIMIT {cap} RETURN m.name AS name'
-)
-_Q_SPF = {
-    'include': 'MATCH (d:HOSTNAME {{name: $v}})-[:SPF_INCLUDE]->(m) WITH m LIMIT {cap} RETURN m.name AS name',
-    'a': 'MATCH (d:HOSTNAME {{name: $v}})-[:SPF_A]->(m) WITH m LIMIT {cap} RETURN m.name AS name',
-    'mx': 'MATCH (d:HOSTNAME {{name: $v}})-[:SPF_MX]->(m) WITH m LIMIT {cap} RETURN m.name AS name',
-    'ip': 'MATCH (d:HOSTNAME {{name: $v}})-[:SPF_IP]->(m) WITH m LIMIT {cap} RETURN m.name AS name',
-    'exists': 'MATCH (d:HOSTNAME {{name: $v}})-[:SPF_EXISTS]->(m) WITH m LIMIT {cap} RETURN m.name AS name',
-}
-_Q_SPF_REDIRECT = 'MATCH (d:HOSTNAME {name: $v})-[:SPF_REDIRECT]->(m) RETURN m.name AS name LIMIT 1'
+
+
+def _withheld(advisories: 'list[dict]') -> bool:
+    return any(a.get('kind') in _WITHHELD_ADVISORIES for a in advisories)
+
+
+def domain_age(created: 'object', today: 'date | None' = None) -> 'tuple[str | None, int | None]':
+    """('YYYY-MM-DD', days since) from a WHOIS create date; (None, None) when there is no usable
+    date. A date in the future is a registry or parse error, not a young domain."""
+    if not isinstance(created, str):
+        return None, None
+    try:
+        day = date.fromisoformat(created.strip()[:10])
+    except ValueError:
+        return None, None
+    age = ((today or datetime.now(timezone.utc).date()) - day).days
+    return (day.isoformat(), age) if age >= 0 else (None, None)
+
+
+def _registrar(row: 'dict | None') -> 'tuple[str | None, str | None]':
+    """(readable name, id) of a REGISTRAR row. The node is NAMED by its IANA id (`iana:292`); the
+    name analysts know is registrarName (#82). An id is never passed off as a name."""
+    if row is None:
+        return None, None
+    name = row.get('name')
+    is_id = isinstance(name, str) and bool(_REGISTRAR_ID_RE.match(name))
+    return row.get('registrar') or (None if is_id else name), name if is_id else None
+
+
+def build_domain_fragments(cfg: dict, ioc: str, notes: 'list[str]', trunc: 'list[str]') -> dict:
+    """dns / whois / spf for a domain, in three queries."""
+    # WHOIS first: its answer also says whether this plan includes contact data.
+    whois_notes: list[dict] = []
+    record: dict = {}
+    entitled = False
+    try:
+        rows = _query(cfg, _Q_WHOIS_HISTORY, {'v': ioc}, whois_notes)
+        record = rows[0] if rows else {}
+        entitled = bool(cfg['api_key'] and rows) and not _withheld(whois_notes)
+    except (WhisperTransportError, WhisperQueryError) as exc:
+        notes.append(f'whois history unavailable ({exc.log_class})')
+
+    types = f'{_RECORD_TYPES}|{_CONTACT_TYPES}' if entitled else _RECORD_TYPES
+    out_notes: list[dict] = []
+    outgoing = _query(cfg, _Q_DOMAIN_OUT.format(types=types, cap=LIST_CAP + 1), {'v': ioc}, out_notes)
+    incoming = _query(cfg, _Q_DOMAIN_IN.format(cap=LIST_CAP + 1), {'v': ioc})
+    by_rel: dict[str, list[dict]] = {}
+    for row in [*outgoing, *incoming]:
+        if isinstance(row.get('name'), str):
+            by_rel.setdefault(str(row.get('rel')), []).append(row)
+
+    def names(rel: str, field: str, cap: int = LIST_CAP, label: 'str | None' = None) -> 'list[str]':
+        found = by_rel.get(rel, [])
+        picked = [r['name'] for r in found if label is None or r.get('label') == label]
+        # A and AAAA share one edge type and so one per-type limit: at the limit, either is partial, and
+        # an empty one may only have been crowded out.
+        if len(picked) > cap or (label and len(found) > LIST_CAP):
+            trunc.append(field)
+        return picked[:cap]
+
+    registrar, registrar_id = _registrar(next(iter(by_rel.get('HAS_REGISTRAR', [])), None))
+    # First-writer-wins: when the same registrar is both current and previous, it is current.
+    current = {r['name'] for r in by_rel.get('HAS_REGISTRAR', [])}
+    earlier = [r for r in by_rel.get('PREV_REGISTRAR', []) if r['name'] not in current]
+    previous, previous_id = _registrar(earlier[0] if earlier else None)
+    created, age_days = domain_age(record.get('createDate'))
+    whois: dict = {
+        'registrar': registrar or record.get('registrar') or None,
+        'registrar_id': registrar_id,
+        'previous_registrar': previous,
+        'previous_registrar_id': previous_id,
+        'created': created,
+        'age_days': age_days,
+    }
+    if entitled and _withheld(out_notes):
+        # The two answers disagree about this plan. No rows here is "withheld", not "no records".
+        notes.append('dns, spf and contact data withheld (not in this plan)')
+        return {'whois': whois}
+    if entitled:
+        orgs = names('REGISTERED_BY', 'whois.registered_by', ORG_CAP)
+        if len(orgs) > 1:
+            notes.append(f'{len(orgs) - 1} additional registrant org(s) not mapped')
+        whois['registered_by'] = orgs[0] if orgs else None
+        whois['email'] = names('HAS_EMAIL', 'whois.email', WHOIS_CAP)
+        whois['phone'] = names('HAS_PHONE', 'whois.phone', WHOIS_CAP)
+    elif _withheld(whois_notes):
+        # Never an empty list: that would read as "this domain has no contact".
+        notes.append('contact data withheld (not in this plan)')
+
+    redirect = names('SPF_REDIRECT', 'spf.redirect', 1)
+    return {
+        'dns': {
+            'a': names('RESOLVES_TO', 'dns.a', label='IPV4'),
+            'aaaa': names('RESOLVES_TO', 'dns.aaaa', label='IPV6'),
+            'cname': names('ALIAS_OF', 'dns.cname'),
+            'ns': names('NAMESERVER_FOR', 'dns.ns'),
+            'mx': names('MAIL_FOR', 'dns.mx'),
+        },
+        'whois': whois,
+        'spf': {
+            **{key: names(rel, f'spf.{key}') for key, rel in _SPF_KEYS.items()},
+            'redirect': redirect[0] if redirect else None,
+        },
+    }
+
+
+# --- web links (opt-in `links`: five more queries) -------------------------------------------
 _Q_LINKS_OUT = (
     'MATCH (d:HOSTNAME {{name: $v}})-[:LINKS_TO]->(o:HOSTNAME) WITH o LIMIT {cap} RETURN o.name AS name'
 )
@@ -1064,25 +1337,12 @@ _Q_LINKS_OUT_SUSPICIOUS_COUNT = (
 )
 
 
-def _names(cfg: dict, cypher: str, ioc: str) -> 'list[str]':
-    """Names from a plain (already-LIMITed) template — no truncation tracking."""
-    rows = execute_query(cfg['api_url'], cfg['api_key'], cypher, {'v': ioc}, cfg['timeout'], cfg['retries'])
-    return [r['name'] for r in rows if isinstance(r.get('name'), str)]
-
-
 def _capped_names(
     cfg: dict, template: str, ioc: str, cap: int, label: str, trunc: 'list[str]'
 ) -> 'list[str]':
     """Names from a {cap}-templated query, capped at `cap`. Queries cap+1 to DETECT
     truncation; records the field label in `trunc` and slices to `cap` when there are more."""
-    rows = execute_query(
-        cfg['api_url'],
-        cfg['api_key'],
-        template.format(cap=cap + 1),
-        {'v': ioc},
-        cfg['timeout'],
-        cfg['retries'],
-    )
+    rows = _query(cfg, template.format(cap=cap + 1), {'v': ioc})
     names = [r['name'] for r in rows if isinstance(r.get('name'), str)]
     if len(names) > cap:
         trunc.append(label)
@@ -1092,10 +1352,33 @@ def _capped_names(
 
 def _count_capped(cfg: dict, cypher: str, ioc: str) -> 'tuple[int, bool]':
     """(count, at_cap). at_cap True when the engine-clamped count hit LINKS_COUNT_CAP."""
-    rows = execute_query(cfg['api_url'], cfg['api_key'], cypher, {'v': ioc}, cfg['timeout'], cfg['retries'])
+    rows = _query(cfg, cypher, {'v': ioc})
     value = rows[0].get('c') if rows else 0
     count = value if isinstance(value, int) else 0
     return count, count >= LINKS_COUNT_CAP
+
+
+def build_links_fragment(cfg: dict, ioc: str, trunc: 'list[str]') -> dict:
+    out_names = _capped_names(cfg, _Q_LINKS_OUT, ioc, LIST_CAP, 'links.outbound', trunc)
+    in_names = _capped_names(cfg, _Q_LINKS_IN, ioc, LIST_CAP, 'links.inbound', trunc)
+    out_total, out_capped = _count_capped(cfg, _Q_LINKS_OUT_COUNT, ioc)
+    in_total, in_capped = _count_capped(cfg, _Q_LINKS_IN_COUNT, ioc)
+    if out_capped:
+        trunc.append('links.outbound_total')
+    if in_capped:
+        trunc.append('links.inbound_total')
+    links = {
+        'outbound': out_names,
+        'outbound_total': out_total,
+        'inbound': in_names,
+        'inbound_total': in_total,
+    }
+    # Threat-linked outbound targets (#30) — emitted only when non-zero (a clean domain
+    # stays quiet; the vast majority link out to nothing threat-listed).
+    suspicious_out, _ = _count_capped(cfg, _Q_LINKS_OUT_SUSPICIOUS_COUNT, ioc)
+    if suspicious_out > 0:
+        links['suspicious_count'] = suspicious_out
+    return links
 
 
 # --- domain variants (no LOOKALIKE_OF edge — generate in-process, confirm registration) ------
@@ -1157,13 +1440,10 @@ def confirm_variants(
     """One UNWIND existence query; only REGISTERED variants survive."""
     if not candidates:
         return []
-    rows = execute_query(
-        cfg['api_url'],
-        cfg['api_key'],
+    rows = _query(
+        cfg,
         'UNWIND $cands AS v MATCH (h:HOSTNAME {name: v}) RETURN h.name AS name',
         {'cands': [c[0] for c in candidates]},
-        cfg['timeout'],
-        cfg['retries'],
     )
     existing = {r['name'] for r in rows if isinstance(r.get('name'), str)}
     confirmed = [{'variant': v, 'method': m, 'confidence': c} for v, m, c in candidates if v in existing]
@@ -1172,65 +1452,9 @@ def confirm_variants(
     return confirmed[:VARIANTS_CAP]
 
 
-def build_domain_fragments(cfg: dict, ioc: str, notes: 'list[str]', trunc: 'list[str]') -> dict:
-    fragments: dict = {
-        'dns': {
-            key: _capped_names(cfg, tpl, ioc, LIST_CAP, f'dns.{key}', trunc) for key, tpl in _Q_DNS.items()
-        },
-    }
-
-    reg_rows = execute_query(
-        cfg['api_url'], cfg['api_key'], _Q_WHOIS_REGISTRARS, {'v': ioc}, cfg['timeout'], cfg['retries']
-    )
-    reg = reg_rows[0] if reg_rows else {}
-    registrar = reg.get('registrar')
-    previous = reg.get('previous')
-    if previous == registrar:
-        previous = None  # first-writer-wins: current state owns the shared node
-    orgs = _capped_names(cfg, _Q_WHOIS_ORG, ioc, ORG_CAP, 'whois.registered_by', trunc)
-    if len(orgs) > 1:
-        notes.append(f'{len(orgs) - 1} additional registrant org(s) not mapped')
-    fragments['whois'] = {
-        'registrar': registrar,
-        'previous_registrar': previous,
-        'registered_by': orgs[0] if orgs else None,
-        'email': _capped_names(cfg, _Q_WHOIS_EMAIL, ioc, WHOIS_CAP, 'whois.email', trunc),
-        'phone': _capped_names(cfg, _Q_WHOIS_PHONE, ioc, WHOIS_CAP, 'whois.phone', trunc),
-    }
-
-    spf = {key: _capped_names(cfg, tpl, ioc, LIST_CAP, f'spf.{key}', trunc) for key, tpl in _Q_SPF.items()}
-    redirect = _names(cfg, _Q_SPF_REDIRECT, ioc)
-    spf['redirect'] = redirect[0] if redirect else None
-    fragments['spf'] = spf
-
-    out_names = _capped_names(cfg, _Q_LINKS_OUT, ioc, LIST_CAP, 'links.outbound', trunc)
-    in_names = _capped_names(cfg, _Q_LINKS_IN, ioc, LIST_CAP, 'links.inbound', trunc)
-    out_total, out_capped = _count_capped(cfg, _Q_LINKS_OUT_COUNT, ioc)
-    in_total, in_capped = _count_capped(cfg, _Q_LINKS_IN_COUNT, ioc)
-    if out_capped:
-        trunc.append('links.outbound_total')
-    if in_capped:
-        trunc.append('links.inbound_total')
-    fragments['links'] = {
-        'outbound': out_names,
-        'outbound_total': out_total,
-        'inbound': in_names,
-        'inbound_total': in_total,
-    }
-    # Threat-linked outbound targets (#30) — emitted only when non-zero (a clean domain
-    # stays quiet; the vast majority link out to nothing threat-listed).
-    suspicious_out, _ = _count_capped(cfg, _Q_LINKS_OUT_SUSPICIOUS_COUNT, ioc)
-    if suspicious_out > 0:
-        fragments['links']['suspicious_count'] = suspicious_out
-
-    fragments['variants'] = confirm_variants(cfg, generate_domain_variants(ioc), trunc)
-    return fragments
-
-
-# --- envelope assembly & payload guard (mapping §4.2 / §8) -----------------------------------
+# --- payload guard (mapping §8) ---------------------------------------------------------------
 MAX_PAYLOAD_BYTES = 60 * 1024
 FRAMING_MARGIN = 1024  # headroom for the Form-B location prefix + integration wrapper (#16)
-_GRANULARITY = {'ipv4': 'ipv4', 'ipv6': 'ipv6', 'domain': 'hostname'}
 # Optional list fields, largest-first, dropped when over budget; core verdict/evidence
 # fields are never dropped. spf.* is included (six lists) so a pathological SPF graph can
 # still be trimmed.
@@ -1250,6 +1474,8 @@ _DROP_ORDER = (
     ('dns', 'ns'),
     ('dns', 'mx'),
     ('dns', 'cname'),
+    ('threat_context', 'techniques'),
+    ('threat_context', 'technique_ids'),
     ('threat_feed', 'feeds'),
 )
 # Never dropped by the last-resort core reduction.
@@ -1271,6 +1497,8 @@ _CORE_KEYS = frozenset(
         'dedup_key',
         'tags',
         'threat_feed',
+        'cve',
+        'url',
         'unmapped_summary',
         'truncated',
     }
@@ -1315,6 +1543,172 @@ def fit_payload(payload: dict, notes: 'list[str]') -> dict:
     return payload
 
 
+# --- file hashes, CVEs, TLS client fingerprints and URLs (mapping §5.5) ----------------------
+# One query each, a small envelope, and none of the DNS, WHOIS or routing lookups. Each builder
+# returns (row, verdict, fragments): `row` feeds the shared envelope fields.
+CONSOLE_URL = 'https://console.whisper.security/investigate'
+# explain() reads the severity and the sources; vulnPosture returns the exploitation facts as
+# numbers, so nothing is parsed out of explain()'s prose. Both in one statement: one query.
+_Q_CVE = (
+    'CALL explain($ioc) YIELD available, level, sources, advisory, coverage '
+    'CALL whisper.vulnPosture({cves: [$ioc]}) YIELD kevCount, ransomwareCount, maxEpss, maxCvss '
+    'RETURN available, level, sources, advisory, coverage, kevCount, ransomwareCount, maxEpss, maxCvss '
+    'LIMIT 1'
+)
+_Q_ASSESS_URL = (
+    'CALL whisper.assessUrl($ioc) '
+    'YIELD band, path_band, apex_band, path_coverage, apex_coverage '
+    'RETURN band, path_band, apex_band, path_coverage, apex_coverage LIMIT 1'
+)
+_NO_DATA = 'no-data'
+
+
+def _score_verdict(level: str) -> 'str | None':
+    if level in _SEVERE:
+        return 'known_bad'
+    return 'suspicious' if level in _SCORED else None
+
+
+def assess_hash(cfg: dict, ioc: str) -> 'tuple[dict, str, dict]':
+    row = call_explain(cfg, ioc)
+    sources = row.get('sources') or []
+    verdict = 'unknown'
+    if row.get('available') and _norm(row.get('coverage')) not in ('', _NO_DATA):
+        # A file no source has seen is `no-data`, which is never a clean bill of health.
+        known_good = any(_norm(s.get('kind')) == 'known-good' for s in sources)
+        verdict = _score_verdict(_norm(row.get('level'))) or ('known_good' if known_good else 'unknown')
+    return row, verdict, {'threat_feed': build_threat_feed(sources, {})} if sources else {}
+
+
+def assess_cve(cfg: dict, ioc: str) -> 'tuple[dict, str, dict]':
+    rows = _query(cfg, _Q_CVE, {'ioc': ioc})
+    row = rows[0] if rows else {'available': False}
+    if not row.get('available') or _norm(row.get('coverage')) in ('', _NO_DATA):
+        return row, 'unknown', {}
+    exploited = (_num(row.get('kevCount')) or 0) > 0
+    ransomware = (_num(row.get('ransomwareCount')) or 0) > 0
+    # A severity score alone says how bad a flaw could be, not that anyone uses it.
+    verdict = 'suspicious' if _norm(row.get('level')) in _SEVERE else 'unknown'
+    cve = {
+        'known_exploited': exploited,
+        'ransomware': ransomware,
+        'epss': _num(row.get('maxEpss')),
+        'cvss': _num(row.get('maxCvss')),
+    }
+    tags = [tag for tag, hit in (('known-exploited', exploited), ('ransomware', ransomware)) if hit]
+    return row, 'known_bad' if exploited else verdict, {'cve': cve, 'tags': tags}
+
+
+def assess_ja3(cfg: dict, ioc: str) -> 'tuple[dict, str, dict]':
+    row = call_explain(cfg, ioc)
+    if not row.get('available') or _norm(row.get('coverage')) in ('', _NO_DATA):
+        return row, 'unknown', {}
+    malware = _norm(row.get('category')) == 'malware'
+    tls = {
+        'fingerprint': ioc,
+        'kind': row.get('kind'),
+        # `family` is what rule 100506 alerts on, so a browser's name must not go there.
+        'family': row.get('family') if malware else None,
+        'label': row.get('label'),
+        'category': row.get('category'),
+    }
+    # Different programs can share a TLS setup, so a match is a lead: suspicious, never known_bad.
+    return row, 'suspicious' if malware else 'unknown', {'tls': tls}
+
+
+def assess_url(cfg: dict, ioc: str) -> 'tuple[dict, str, dict]':
+    rows = _query(cfg, _Q_ASSESS_URL, {'ioc': ioc})
+    found = rows[0] if rows else {}
+    row = {'available': bool(rows), 'level': found.get('band'), 'coverage': found.get('path_coverage')}
+    coverage = _norm(found.get('path_coverage'))
+    verdict = _score_verdict(_norm(found.get('band')))
+    if verdict is None:
+        if coverage in ('malicious-evidenced', 'ambiguous'):
+            verdict = 'suspicious'
+        else:
+            # A clean host says nothing about one page on it: only a clean PATH is known_good.
+            verdict = 'known_good' if coverage == 'known-clean' else 'unknown'
+    url = {
+        'path_level': found.get('path_band'),
+        'host_level': found.get('apex_band'),
+        'path_coverage': found.get('path_coverage'),
+        'host_coverage': found.get('apex_coverage'),
+    }
+    return row, verdict, {'url': url} if rows else {}
+
+
+_ASSESSORS = {'hash': assess_hash, 'cve': assess_cve, 'ja3': assess_ja3, 'url': assess_url}
+
+
+# --- envelope assembly (mapping §4.2) ---------------------------------------------------------
+_GRANULARITY = {
+    'ipv4': 'ipv4',
+    'ipv6': 'ipv6',
+    'domain': 'hostname',
+    'hash': 'file-hash',
+    'cve': 'cve',
+    'ja3': 'tls-fingerprint',
+    'url': 'url',
+}
+
+
+def _enrich_node(cfg: dict, ioc: str, ioc_type: str, row: dict, whisper: dict, notes, trunc) -> None:
+    """Fill the envelope for an IP or a domain. explain() is already in hand; everything here is
+    best-effort: a failed query leaves a note and never discards the verdict (auth errors still
+    terminate the run)."""
+    sources = row.get('sources') or []
+    extra = cfg['extra']
+
+    def attempt(what: str, build, failed: str = 'unavailable') -> 'dict | None':
+        try:
+            return build()
+        except WhisperDeadlineError:
+            # Running out of the invocation's wall-clock budget here is the intended outage
+            # behaviour: the verdict is in hand, the optional context is what gets dropped.
+            notes.append(f'{what} skipped (deadline)')
+        except (WhisperTransportError, WhisperQueryError) as exc:
+            notes.append(f'{what} {failed} ({exc.log_class})')
+        return None
+
+    # A feed listing proves the node exists (you can't be listed without one); otherwise
+    # node existence is confirmed by fetch_flags.
+    before = len(notes)
+    node = attempt('flags', lambda: fetch_flags(cfg, ioc, ioc_type))
+    flags_failed = len(notes) > before
+    assessed = _norm(row.get('coverage')) not in ('', _NO_DATA)
+    known = bool(sources) or node is not None or (flags_failed and assessed)
+    node = node or {}
+    whisper['known'] = known
+    whisper['verdict'] = verdict = derive_verdict(row, node, known)
+    if not known:
+        if flags_failed:
+            whisper['known'] = None  # not looked up is not the same as absent
+        return
+    whisper['graph_node_id'] = f'{whisper["coverage"]["granularity"]}/{ioc}'
+    whisper['threat_feed'] = build_threat_feed(sources, node)
+    whisper['tags'] = build_tags(node, sources, verdict)
+    if ioc_type == 'domain':
+        build = lambda: build_domain_fragments(cfg, ioc, notes, trunc)  # noqa: E731
+    else:
+        build = lambda: build_ip_fragments(cfg, ioc, ioc_type, node)  # noqa: E731
+    fragments = attempt('context', build, 'enrichment degraded')
+    whisper.update(fragments or {})
+    if verdict in ACCUSED_VERDICTS:
+        actors = attempt('threat actors', lambda: build_threat_context(cfg, ioc, trunc))
+        if actors:
+            whisper['threat_context'] = actors
+    # Opt-ins last, each on its own, so none of them can cost the default fields.
+    if ioc_type == 'ipv4' and 'tls_fingerprint' in extra:
+        tls = attempt('tls fingerprint', lambda: build_tls_fragment(cfg, ioc))
+        if tls:
+            whisper['tls'] = tls
+    if ioc_type == 'domain' and 'links' in extra:
+        whisper['links'] = attempt('links', lambda: build_links_fragment(cfg, ioc, trunc))
+    if ioc_type == 'domain' and 'variants' in extra:
+        candidates = generate_domain_variants(ioc)
+        whisper['variants'] = attempt('variants', lambda: confirm_variants(cfg, candidates, trunc))
+
+
 def enrich(
     ioc: str,
     ioc_type: str,
@@ -1328,34 +1722,39 @@ def enrich(
 ) -> dict:
     """Build the full injection payload ({'integration': ..., 'whisper': {...}}) for one IOC.
 
-    explain() is the authoritative verdict source (threat evidence from sources[], never
-    Cypher LISTED_IN) and is FAIL-HARD — the verdict depends on it. The category fragments
-    are best-effort: a transport/query failure in any auxiliary query degrades with a note
-    rather than discarding an already-computed verdict (auth errors still terminate). The
-    whole datagram respects the 60 KB socket budget.
+    The first query is FAIL-HARD: the verdict depends on it. The context around the verdict is
+    best-effort and degrades with a note. A default run costs at most 6 queries for a domain, 4
+    for an IP and 1 for anything else, so a caller without a key (100 an hour) gets real use out
+    of it. The whole datagram respects the 60 KB socket budget.
     """
     cfg = {'api_url': api_url, 'api_key': api_key, 'timeout': timeout, 'retries': retries, 'extra': extra}
     notes: list[str] = []
     trunc: list[str] = []
+    is_node = ioc_type in _NODE_LABELS
 
-    explain_row = call_explain(cfg, ioc)  # fail-hard
-    available = bool(explain_row.get('available', False))
-    granularity = _GRANULARITY[ioc_type]
-    kind = 'domain' if ioc_type == 'domain' else 'ip'
-    if explain_row.get('retryAfter') is not None:
-        notes.append(f'scoring degraded (retryAfter={explain_row["retryAfter"]})')
+    verdict, fragments = 'unknown', {}
+    if is_node:
+        row = call_explain(cfg, ioc)
+    else:
+        row, verdict, fragments = _ASSESSORS[ioc_type](cfg, ioc)
+    available = bool(row.get('available', False))
+    if row.get('retryAfter') is not None:
+        notes.append(f'scoring degraded (retryAfter={row["retryAfter"]})')
+    coverage = _engine_coverage(row.get('coverage'), notes)
 
     whisper: dict = {
-        'schema_version': '1.0',
+        'schema_version': '1.1',
         'ioc': ioc,
         'type': ioc_type,
-        'known': False,  # set from real node existence below (explain().found is unreliable)
+        # For an IP or a domain: real node existence, set below (explain().found is unreliable).
+        'known': available and not is_node and _norm(coverage) not in ('', _NO_DATA),
         'available': available,
-        'verdict': 'unknown',
-        'risk_score': float(explain_row.get('score') or 0.0),
-        'level': str(explain_row.get('level') or 'NONE'),
-        'advisory': explain_row.get('advisory'),
-        'permalink': f'{api_url}/{kind}/{ioc}',
+        'verdict': verdict,
+        'risk_score': _rounded(row.get('verdictScore')),
+        'level': str(row.get('level') or 'NONE'),
+        'advisory': row.get('advisory'),
+        # The console page for this indicator; people without an account are asked to sign in.
+        'permalink': f'{CONSOLE_URL}?q={quote(ioc, safe="")}' if is_node else None,
         'graph_node_id': None,
         'source_ref': source_ref,
         # granularity is derived from the IOC type; data_coverage is the engine's scalar
@@ -1363,53 +1762,22 @@ def enrich(
         # object). shared_host is unavailable at REST. None values are stripped before send
         # (nullable fields are omitted, never JSON null — §2.4).
         'coverage': {
-            'granularity': granularity,
+            'granularity': _GRANULARITY[ioc_type],
             'shared_host': None,
-            'data_coverage': _engine_coverage(explain_row.get('coverage'), notes),
+            'data_coverage': coverage,
         },
         'dedup_key': dedup_key,
         'unmapped_summary': None,
         'truncated': False,
+        **fragments,
     }
     payload = {'integration': INTEGRATION_NAME, 'whisper': whisper}
-
-    # A feed listing proves the node exists (you can't be listed without one); otherwise
-    # node existence is confirmed by fetch_flags. Both are best-effort past the verdict.
-    sources = explain_row.get('sources') or []
-    flags: dict = {}
-    known = bool(sources)
-    if available:
-        try:
-            node = fetch_flags(cfg, ioc, ioc_type)  # None → no node
-            known = known or node is not None
-            flags = node or {}
-        except (WhisperTransportError, WhisperQueryError) as exc:
-            notes.append(f'flags unavailable ({exc.log_class})')  # known may still hold via sources
-        whisper['known'] = known
-        if known:
-            whisper['graph_node_id'] = f'{granularity}/{ioc}'
-            threat_feed = build_threat_feed(sources, flags)
-            whisper['threat_feed'] = threat_feed
-            whisper['tags'] = build_tags(flags, threat_feed['categories'])
-            try:
-                if ioc_type == 'domain':
-                    whisper.update(build_domain_fragments(cfg, ioc, notes, trunc))
-                else:
-                    whisper.update(build_ip_fragments(cfg, ioc, ioc_type, flags, notes))
-            except (WhisperTransportError, WhisperQueryError) as exc:
-                # Context fragments are best-effort — keep the verdict + threat_feed. Running out
-                # of the invocation's wall-clock budget here is the intended outage behaviour:
-                # the verdict is already in hand, the optional context is what gets dropped.
-                if isinstance(exc, WhisperDeadlineError):
-                    notes.append('context skipped (deadline)')
-                else:
-                    notes.append(f'context enrichment degraded ({exc.log_class})')
+    if is_node and available:
+        _enrich_node(cfg, ioc, ioc_type, row, whisper, notes, trunc)
 
     if trunc:
         whisper['truncated'] = True
         notes.append(f'lists truncated: {", ".join(sorted(set(trunc)))}')
-
-    whisper['verdict'] = derive_verdict(explain_row, flags, known)
     if notes:
         whisper['unmapped_summary'] = '; '.join(notes)
     # Strip nulls BEFORE the budget check so fit_payload measures the bytes actually sent
@@ -1591,7 +1959,7 @@ def main(args: 'list[str]') -> int:
     except FileNotFoundError:
         log_always(f'# Error: Alert file not found: {args[ALERT_INDEX]}')
         return ERR_FILE_NOT_FOUND
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         log_always(f'# Error: Invalid alert JSON: {exc}')
         return ERR_INVALID_JSON
 
@@ -1606,11 +1974,20 @@ def main(args: 'list[str]') -> int:
     if not candidates:
         return 0
 
-    options = load_options(args[OPTIONS_INDEX] if len(args) > OPTIONS_INDEX else '')
+    try:
+        options = load_options(args[OPTIONS_INDEX] if len(args) > OPTIONS_INDEX else '')
+        excluded = resolve_exclude_domains(options, os.environ)
+    except OptionsError as exc:
+        # The stock integrations stop with the same code on options they cannot parse.
+        log_always(f'# Error: Invalid options: {exc}. Nothing is looked up until this is fixed')
+        return ERR_INVALID_JSON
     api_url = resolve_api_url(options, os.environ)
     dedup_ttl = resolve_dedup_ttl(options, os.environ)
     include_agent = resolve_dedup_scope(options, os.environ)
     extra = resolve_extra_enrichments(options, os.environ)
+    if 'url_lookup' in extra:
+        candidates += extract_urls(alert)
+    candidates = drop_excluded(candidates, excluded)
     budget = resolve_deadline(options, os.environ)
     max_iocs = resolve_max_iocs(options, os.environ)
     api_key = resolve_api_key(args[APIKEY_INDEX] if len(args) > APIKEY_INDEX else '', os.environ)
@@ -1622,19 +1999,22 @@ def main(args: 'list[str]') -> int:
     # alert at a time, so this is what keeps a slow or blackholed API from stalling the manager:
     # stamped once here, read by every graph query (the execute_query wrapper), and checked again
     # before each IOC so a budget already spent skips the rest in microseconds.
-    global _INVOCATION_DEADLINE
+    global _INVOCATION_DEADLINE, _rate_limit_logged
+    _rate_limit_logged = False
     deadline = time.monotonic() + budget
     _INVOCATION_DEADLINE = deadline
     previous_handler = _arm_hard_ceiling(budget + 1.0)
 
     emitted = 0
     errors = 0
+    out_of_time = 0
     attempted = 0
     try:
         for ioc, ioc_type, field_path in candidates:
             if time.monotonic() >= deadline:
                 log_skip('deadline', ioc=ioc)
                 errors += 1  # the run was cut short — an all-skipped run exits non-zero (TC-13)
+                out_of_time += 1
                 continue
             key = make_dedup_key(ioc_type, ioc, agent_id, include_agent)
             log_invoke(ioc, ioc_type, key)
@@ -1667,9 +2047,19 @@ def main(args: 'list[str]') -> int:
                 # Terminal: the same key fails for every remaining candidate — stop the run.
                 log_error(exc)
                 return ERR_AUTH
+            except WhisperRateLimitError:
+                # The limit is per caller, not per indicator: the rest would get the same answer.
+                errors += 1
+                break
             except WhisperError as exc:
                 log_error(exc)
                 errors += 1
+            except _SHAPE_ERRORS as exc:
+                log_error(WhisperQueryError(f'unexpected answer ({type(exc).__name__}: {exc})'))
+                errors += 1
+        if out_of_time and out_of_time == errors and not emitted:
+            # Nothing else in this run says why it is about to end with exit status 1.
+            log_error(WhisperDeadlineError(f'no time left to look up {out_of_time} indicator(s)'))
     except WhisperDeadlineError as exc:
         # The hard ceiling fired outside a query (a stalled dedup/socket step): the budget is gone,
         # so stop the whole run rather than start anything else.
