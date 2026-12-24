@@ -75,7 +75,7 @@ def process_args(args) -> None:
     args : list[str]
         The argument list from main call
     """
-    debug('# Running Slack script')
+    debug('# Running incident.io script')
 
     # Read args
     alert_file_location: str = args[ALERT_INDEX]
@@ -103,7 +103,7 @@ def process_args(args) -> None:
         debug('# ERROR: Empty message')
         raise Exception
 
-    debug(f'# Sending message {msg} to Slack server')
+    debug(f'# Sending message {msg} to incident.io server')
     send_msg(msg, webhook)
     
 def debug(msg: str) -> None:
@@ -121,7 +121,7 @@ def debug(msg: str) -> None:
             f.write(msg + '\n')
 
 def generate_msg(alert: any, options: any) -> any:
-    """Generate the JSON object with the message to be send
+    """Generate the JSON object with the message to be sent
     Maps a Wazuh alert into incident.io's expected payload format.
 
     Parameters
@@ -198,14 +198,14 @@ def get_json_alert(file_location: str) -> any:
     Returns
     -------
     dict: any
-        The JSON object read it.
+        The JSON object read from the file.
 
     Raises
     ------
     FileNotFoundError
         If no JSON file is found.
     JSONDecodeError
-        If no valid JSON file are used
+        If no valid JSON file is used
     """
     try:
         with open(file_location) as alert_file:
@@ -228,12 +228,12 @@ def get_json_options(file_location: str) -> any:
     Returns
     -------
     dict: any
-        The JSON object read it.
+        The JSON object read from the file.
 
     Raises
     ------
     JSONDecodeError
-        If no valid JSON file are used
+        If no valid JSON file is used
     """
     try:
         with open(file_location) as options_file:
