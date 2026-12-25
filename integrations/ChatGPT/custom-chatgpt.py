@@ -95,7 +95,7 @@ def request_chatgpt_info(alert, apikey, apiurl):
             if "srcuser" in alert["data"]:
                 proposal = proposal + "; Source user: "+ alert["data"]["srcuser"]
             if "dstuser" in alert["data"]:
-                proposal = proposal + "; Destination user: "+ alert["data"]["srcip"]
+                proposal = proposal + "; Destination user: "+ alert["data"]["dstuser"]
             if "shell" in alert["data"]:
                 proposal = proposal + "; Shell from user: "+ alert["data"]["shell"]
             if "home" in alert["data"]:
