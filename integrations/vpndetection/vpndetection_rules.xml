@@ -1,0 +1,53 @@
+<!-- VPNDetection: what the source address of another alert is. Place in /var/ossec/etc/rules/ -->
+<group name="vpndetection,">
+  <!-- Every answer. Raise the level to 3 to keep the ones with nothing found too. -->
+  <rule id="110860" level="0">
+    <decoded_as>json</decoded_as>
+    <field name="integration" type="pcre2">^vpndetection$</field>
+    <description>VPNDetection: $(vpndetection.srcip) looked up</description>
+  </rule>
+
+  <rule id="110861" level="5">
+    <if_sid>110860</if_sid>
+    <field name="vpndetection.error" type="pcre2">.+</field>
+    <description>VPNDetection: the lookup of $(vpndetection.srcip) failed ($(vpndetection.error))</description>
+    <options>no_full_log</options>
+    <group>vpndetection_error,</group>
+  </rule>
+
+  <rule id="110862" level="3">
+    <if_sid>110860</if_sid>
+    <field name="vpndetection.is_relay" type="pcre2">^true$</field>
+    <description>VPNDetection: $(vpndetection.srcip) is a privacy relay - $(vpndetection.source.description)</description>
+    <options>no_full_log</options>
+    <group>vpndetection_relay,</group>
+  </rule>
+
+  <!-- Without an API key an answer can leave the VPN flag out. A free key answers it. -->
+  <rule id="110865" level="3">
+    <if_sid>110860</if_sid>
+    <field name="vpndetection.is_vpn" type="pcre2">^unknown$</field>
+    <description>VPNDetection: no answer on whether $(vpndetection.srcip) is a VPN, set an api_key in ossec.conf</description>
+    <options>no_full_log</options>
+    <group>vpndetection_unknown,</group>
+  </rule>
+
+  <rule id="110863" level="6">
+    <if_sid>110860</if_sid>
+    <field name="vpndetection.is_vpn" type="pcre2">^true$</field>
+    <description>VPNDetection: $(vpndetection.srcip) is a VPN - $(vpndetection.source.description)</description>
+    <options>no_full_log</options>
+    <group>vpndetection_vpn,</group>
+  </rule>
+
+  <rule id="110864" level="8">
+    <if_sid>110860</if_sid>
+    <field name="vpndetection.is_tor" type="pcre2">^true$</field>
+    <description>VPNDetection: $(vpndetection.srcip) is Tor - $(vpndetection.source.description)</description>
+    <mitre>
+      <id>T1090.003</id>
+    </mitre>
+    <options>no_full_log</options>
+    <group>vpndetection_tor,</group>
+  </rule>
+</group>
